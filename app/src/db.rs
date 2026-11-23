@@ -1,0 +1,627 @@
+//! Talks to PostgreSQL on a background thread so the window never freezes.
+
+use crate::model::{Connection, SslMode};
+use crate::sql::{literal, qualified, regclass};
+use eframe::egui;
+use postgres::{Client, Config, NoTls, SimpleQueryMessage};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default)]
+pub struct QueryResult {
+    pub statement: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    /// Rows returned or affected, from the command tag.
+    pub affected: Option<u64>,
+    pub elapsed_ms: u128,
+}
+
+impl QueryResult {
+    pub fn has_rows(&self) -> bool {
+        !self.columns.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    Table,
+    View,
+    MatView,
+    Function,
+    Sequence,
+}
+
+impl ItemKind {
+    pub fn section(self) -> &'static str {
+        match self {
+            ItemKind::Table => "Tables",
+            ItemKind::View => "Views",
+            ItemKind::MatView => "Materialized Views",
+            ItemKind::Function => "Functions",
+            ItemKind::Sequence => "Sequences",
+        }
+    }
+    pub fn editable(self) -> bool {
+        self == ItemKind::Table
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub schema: String,
+    pub name: String,
+    pub kind: ItemKind,
+    pub oid: String,
+    pub args: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    #[allow(dead_code)]
+    pub not_null: bool,
+    pub default: String,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TableMeta {
+    pub columns: Vec<ColumnInfo>,
+}
+
+impl TableMeta {
+    pub fn pk(&self) -> Vec<String> {
+        self.columns.iter().filter(|c| c.primary).map(|c| c.name.clone()).collect()
+    }
+    pub fn type_of(&self, col: &str) -> &str {
+        self.columns.iter().find(|c| c.name == col).map(|c| c.data_type.as_str()).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Structure {
+    pub columns: QueryResult,
+    pub indexes: QueryResult,
+    pub constraints: QueryResult,
+    pub triggers: QueryResult,
+}
+
+pub struct DataRequest {
+    pub schema: String,
+    pub table: String,
+    pub where_sql: String,
+    pub order_sql: String,
+    pub limit: u32,
+    pub offset: u64,
+    pub count: bool,
+}
+
+pub enum Req {
+    Schemas { show_system: bool },
+    Items { schema: String },
+    Data { tab: u64, req: DataRequest },
+    Structure { tab: u64, schema: String, table: String },
+    Run { tab: u64, statements: Vec<String> },
+    /// Statements run together in one transaction (saving edits, dropping...).
+    Batch { tab: u64, statements: Vec<String> },
+    FunctionDef { tab: u64, oid: String },
+    Databases,
+}
+
+pub enum Resp {
+    Connected { version: String },
+    ConnectFailed(String),
+    Schemas(Result<Vec<String>, String>),
+    Items { schema: String, items: Result<Vec<Item>, String> },
+    Data { tab: u64, result: Result<(QueryResult, TableMeta, Option<i64>, bool), String> },
+    Structure { tab: u64, result: Result<Structure, String> },
+    Run { tab: u64, results: Vec<QueryResult>, error: Option<String> },
+    Batch { tab: u64, result: Result<(), String> },
+    FunctionDef { tab: u64, result: Result<String, String> },
+    Databases(Result<Vec<String>, String>),
+    /// Every statement sent to the server, for the console.
+    Log { sql: String, ms: u128, ok: bool },
+}
+
+type CancelFn = Box<dyn Fn() + Send + Sync>;
+
+pub struct DbHandle {
+    tx: Sender<Req>,
+    pub rx: Receiver<Resp>,
+    cancel: Arc<Mutex<Option<CancelFn>>>,
+    pub pending: usize,
+}
+
+impl DbHandle {
+    pub fn open(conn: Connection, ctx: egui::Context) -> DbHandle {
+        let (tx, worker_rx) = channel::<Req>();
+        let (worker_tx, rx) = channel::<Resp>();
+        let cancel: Arc<Mutex<Option<CancelFn>>> = Arc::new(Mutex::new(None));
+        let cancel2 = cancel.clone();
+        std::thread::spawn(move || worker(conn, worker_rx, worker_tx, cancel2, ctx));
+        DbHandle { tx, rx, cancel, pending: 1 }
+    }
+
+    pub fn send(&mut self, r: Req) {
+        self.pending += 1;
+        let _ = self.tx.send(r);
+    }
+
+    pub fn cancel(&self) {
+        if let Ok(g) = self.cancel.lock() {
+            if let Some(f) = g.as_ref() {
+                f();
+            }
+        }
+    }
+}
+
+fn config(c: &Connection) -> Config {
+    let mut cfg = Config::new();
+    cfg.host(if c.host.trim().is_empty() { "127.0.0.1" } else { c.host.trim() })
+        .port(c.port)
+        .user(if c.user.is_empty() { "postgres" } else { &c.user })
+        .dbname(&c.database_or_default())
+        .application_name("Tablecraft")
+        .connect_timeout(Duration::from_secs(10));
+    if !c.password.is_empty() {
+        cfg.password(&c.password);
+    }
+    cfg
+}
+
+fn tls() -> Result<postgres_native_tls::MakeTlsConnector, String> {
+    let connector = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_hostnames(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(postgres_native_tls::MakeTlsConnector::new(connector))
+}
+
+pub fn connect(c: &Connection) -> Result<(Client, CancelFn), String> {
+    let mut cfg = config(c);
+    let client = match c.ssl_mode {
+        SslMode::Disable => {
+            cfg.ssl_mode(postgres::config::SslMode::Disable);
+            cfg.connect(NoTls).map_err(fmt_err)?
+        }
+        SslMode::Prefer | SslMode::Require => {
+            cfg.ssl_mode(if c.ssl_mode == SslMode::Require {
+                postgres::config::SslMode::Require
+            } else {
+                postgres::config::SslMode::Prefer
+            });
+            cfg.connect(tls()?).map_err(fmt_err)?
+        }
+    };
+    let token = client.cancel_token();
+    let ssl = c.ssl_mode;
+    let cancel: CancelFn = Box::new(move || {
+        let t = token.clone();
+        std::thread::spawn(move || {
+            let _ = match ssl {
+                SslMode::Disable => t.cancel_query(NoTls),
+                _ => match tls() {
+                    Ok(tls) => t.cancel_query(tls),
+                    Err(_) => Ok(()),
+                },
+            };
+        });
+    });
+    Ok((client, cancel))
+}
+
+/// Test a connection: connect, ask for the version, disconnect.
+pub fn test(c: &Connection) -> Result<String, String> {
+    let (mut client, _) = connect(c)?;
+    let v = server_version(&mut client)?;
+    Ok(v)
+}
+
+fn server_version(client: &mut Client) -> Result<String, String> {
+    let r = simple(client, "SHOW server_version")?;
+    Ok(r.first()
+        .and_then(|r| r.rows.first())
+        .and_then(|r| r.first().cloned().flatten())
+        .map(|v| v.split_whitespace().next().unwrap_or("").to_string())
+        .unwrap_or_default())
+}
+
+pub fn fmt_err(e: postgres::Error) -> String {
+    if let Some(db) = e.as_db_error() {
+        let mut s = format!("{}: {}", db.severity(), db.message());
+        if let Some(d) = db.detail() {
+            s.push_str(&format!("\nDETAIL: {d}"));
+        }
+        if let Some(h) = db.hint() {
+            s.push_str(&format!("\nHINT: {h}"));
+        }
+        s
+    } else {
+        let mut s = e.to_string();
+        let mut src = std::error::Error::source(&e);
+        while let Some(inner) = src {
+            s.push_str(&format!(": {inner}"));
+            src = inner.source();
+        }
+        s
+    }
+}
+
+fn simple(client: &mut Client, sql: &str) -> Result<Vec<QueryResult>, String> {
+    let msgs = client.simple_query(sql).map_err(fmt_err)?;
+    let mut out = Vec::new();
+    let mut cur = QueryResult { statement: sql.to_string(), ..Default::default() };
+    for m in msgs {
+        match m {
+            SimpleQueryMessage::RowDescription(cols) => {
+                cur.columns = cols.iter().map(|c| c.name().to_string()).collect();
+            }
+            SimpleQueryMessage::Row(r) => {
+                if cur.columns.is_empty() {
+                    cur.columns = r.columns().iter().map(|c| c.name().to_string()).collect();
+                }
+                cur.rows.push((0..r.len()).map(|i| r.get(i).map(|s| s.to_string())).collect());
+            }
+            SimpleQueryMessage::CommandComplete(n) => {
+                cur.affected = Some(n);
+                out.push(std::mem::replace(
+                    &mut cur,
+                    QueryResult { statement: sql.to_string(), ..Default::default() },
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !cur.columns.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+struct Worker {
+    conn: Connection,
+    client: Client,
+    tx: Sender<Resp>,
+    ctx: egui::Context,
+}
+
+impl Worker {
+    fn q(&mut self, sql: &str) -> Result<Vec<QueryResult>, String> {
+        let t = Instant::now();
+        let r = simple(&mut self.client, sql);
+        let ms = t.elapsed().as_millis();
+        let _ = self.tx.send(Resp::Log { sql: sql.to_string(), ms, ok: r.is_ok() });
+        if r.is_err() && self.client.is_closed() {
+            // connection dropped: reconnect once and retry
+            if let Ok((c, _)) = connect(&self.conn) {
+                self.client = c;
+                return simple(&mut self.client, sql);
+            }
+        }
+        r.map(|mut v| {
+            for x in &mut v {
+                x.elapsed_ms = ms;
+            }
+            v
+        })
+    }
+
+    fn one(&mut self, sql: &str) -> Result<QueryResult, String> {
+        Ok(self.q(sql)?.into_iter().next().unwrap_or_default())
+    }
+
+    fn handle(&mut self, req: Req) -> Resp {
+        match req {
+            Req::Schemas { show_system } => {
+                let filter = if show_system {
+                    ""
+                } else {
+                    " WHERE nspname NOT IN ('pg_catalog','information_schema') AND nspname NOT LIKE 'pg\\_toast%' AND nspname NOT LIKE 'pg\\_temp\\_%'"
+                };
+                let sql = format!("SELECT nspname FROM pg_catalog.pg_namespace{filter} ORDER BY nspname");
+                Resp::Schemas(self.one(&sql).map(|r| {
+                    r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect()
+                }))
+            }
+            Req::Items { schema } => {
+                let s = literal(&schema);
+                let sql = format!(
+                    "SELECT c.relname, CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'matview' WHEN 'S' THEN 'sequence' ELSE 'table' END, c.oid::text, '' \
+                     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = {s} AND c.relkind IN ('r','p','v','m','f','S') \
+                     UNION ALL SELECT p.proname, 'function', p.oid::text, pg_catalog.pg_get_function_identity_arguments(p.oid) \
+                     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = {s} \
+                     ORDER BY 1"
+                );
+                let items = self.one(&sql).map(|r| {
+                    r.rows
+                        .into_iter()
+                        .map(|row| {
+                            let g = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+                            Item {
+                                schema: schema.clone(),
+                                name: g(0),
+                                kind: match g(1).as_str() {
+                                    "view" => ItemKind::View,
+                                    "matview" => ItemKind::MatView,
+                                    "sequence" => ItemKind::Sequence,
+                                    "function" => ItemKind::Function,
+                                    _ => ItemKind::Table,
+                                },
+                                oid: g(2),
+                                args: g(3),
+                            }
+                        })
+                        .collect()
+                });
+                Resp::Items { schema, items }
+            }
+            Req::Data { tab, req } => Resp::Data { tab, result: self.data(req) },
+            Req::Structure { tab, schema, table } => Resp::Structure { tab, result: self.structure(&schema, &table) },
+            Req::Run { tab, statements } => {
+                let mut results = Vec::new();
+                let mut error = None;
+                for st in statements {
+                    match self.q(&st) {
+                        Ok(mut rs) => {
+                            if rs.is_empty() {
+                                rs.push(QueryResult { statement: st.clone(), ..Default::default() });
+                            }
+                            for r in &mut rs {
+                                r.statement = st.clone();
+                            }
+                            results.extend(rs);
+                        }
+                        Err(e) => {
+                            error = Some(format!("{e}\n\nQuery: {st}"));
+                            break;
+                        }
+                    }
+                }
+                Resp::Run { tab, results, error }
+            }
+            Req::Batch { tab, statements } => {
+                let mut sql = String::from("BEGIN;\n");
+                for s in &statements {
+                    sql.push_str(s);
+                    sql.push_str(";\n");
+                }
+                sql.push_str("COMMIT;");
+                let result = match self.q(&sql) {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        let _ = simple(&mut self.client, "ROLLBACK");
+                        Err(e)
+                    }
+                };
+                Resp::Batch { tab, result }
+            }
+            Req::FunctionDef { tab, oid } => {
+                let sql = format!("SELECT pg_catalog.pg_get_functiondef({}::oid)", literal(&oid));
+                Resp::FunctionDef {
+                    tab,
+                    result: self.one(&sql).map(|r| {
+                        r.rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()).unwrap_or_default()
+                    }),
+                }
+            }
+            Req::Databases => Resp::Databases(
+                self.one("SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate ORDER BY datname")
+                    .map(|r| r.rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect()),
+            ),
+        }
+    }
+
+    fn meta(&mut self, schema: &str, table: &str) -> Result<TableMeta, String> {
+        let rc = regclass(schema, table);
+        let sql = format!(
+            "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull::text, \
+             COALESCE(pg_catalog.pg_get_expr(d.adbin, d.adrelid), ''), \
+             EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey))::text \
+             FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = {rc} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+        );
+        let r = self.one(&sql)?;
+        Ok(TableMeta {
+            columns: r
+                .rows
+                .into_iter()
+                .map(|row| {
+                    let g = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+                    ColumnInfo {
+                        name: g(0),
+                        data_type: g(1),
+                        not_null: g(2) == "true",
+                        default: g(3),
+                        primary: g(4) == "true",
+                    }
+                })
+                .collect(),
+        })
+    }
+
+    fn data(&mut self, d: DataRequest) -> Result<(QueryResult, TableMeta, Option<i64>, bool), String> {
+        let meta = self.meta(&d.schema, &d.table)?;
+        let from = qualified(&d.schema, &d.table);
+        let wh = if d.where_sql.is_empty() { String::new() } else { format!(" WHERE {}", d.where_sql) };
+        let order = if d.order_sql.is_empty() { String::new() } else { format!(" ORDER BY {}", d.order_sql) };
+        let sql = format!("SELECT * FROM {from}{wh}{order} LIMIT {} OFFSET {}", d.limit, d.offset);
+        let result = self.one(&sql)?;
+        let mut total = None;
+        let mut estimated = false;
+        if (result.rows.len() as u64) < d.limit as u64 {
+            total = Some(d.offset as i64 + result.rows.len() as i64);
+        } else if d.count {
+            // Large tables without a filter use the planner's estimate, like the original.
+            if d.where_sql.is_empty() {
+                let est = self
+                    .one(&format!(
+                        "SELECT reltuples::int8 FROM pg_catalog.pg_class WHERE oid = {}",
+                        regclass(&d.schema, &d.table)
+                    ))
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|r| r.first().cloned().flatten()))
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(-1);
+                if est > ESTIMATE_THRESHOLD {
+                    total = Some(est);
+                    estimated = true;
+                }
+            }
+            if total.is_none() {
+                total = self
+                    .one(&format!("SELECT count(*) FROM {from}{wh}"))
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|r| r.first().cloned().flatten()))
+                    .and_then(|v| v.parse().ok());
+            }
+        }
+        Ok((result, meta, total, estimated))
+    }
+
+    fn structure(&mut self, schema: &str, table: &str) -> Result<Structure, String> {
+        let rc = regclass(schema, table);
+        let columns = self.one(&format!(
+            "SELECT a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
+             CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable, \
+             pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default, \
+             CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey)) THEN 'YES' ELSE '' END AS primary_key, \
+             (SELECT string_agg(c.confrelid::regclass::text, ', ') FROM pg_catalog.pg_constraint c WHERE c.conrelid = a.attrelid AND c.contype = 'f' AND a.attnum = ANY(c.conkey)) AS foreign_key, \
+             pg_catalog.col_description(a.attrelid, a.attnum) AS comment \
+             FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = {rc} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+        ))?;
+        let indexes = self.one(&format!(
+            "SELECT ix.relname AS index_name, upper(am.amname) AS index_algorithm, CASE WHEN i.indisunique THEN 'YES' ELSE '' END AS is_unique, \
+             CASE WHEN i.indisprimary THEN 'YES' ELSE '' END AS is_primary, pg_catalog.pg_get_indexdef(i.indexrelid) AS index_definition \
+             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid JOIN pg_catalog.pg_am am ON am.oid = ix.relam \
+             WHERE i.indrelid = {rc} ORDER BY ix.relname"
+        ))?;
+        let constraints = self.one(&format!(
+            "SELECT conname AS constraint_name, CASE contype WHEN 'p' THEN 'PRIMARY KEY' WHEN 'f' THEN 'FOREIGN KEY' \
+             WHEN 'u' THEN 'UNIQUE' WHEN 'c' THEN 'CHECK' WHEN 'x' THEN 'EXCLUDE' ELSE contype::text END AS constraint_type, \
+             pg_catalog.pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint WHERE conrelid = {rc} ORDER BY 2, 1"
+        ))?;
+        let triggers = self.one(&format!(
+            "SELECT trigger_name AS name, event_manipulation AS event, action_timing AS timing, action_statement AS statement \
+             FROM information_schema.triggers WHERE event_object_schema = {} AND event_object_table = {} ORDER BY 1",
+            literal(schema),
+            literal(table)
+        ))?;
+        Ok(Structure { columns, indexes, constraints, triggers })
+    }
+}
+
+/// Above this many estimated rows the page count uses the estimate instead of COUNT(*).
+pub const ESTIMATE_THRESHOLD: i64 = 100_000;
+
+fn worker(
+    conn: Connection,
+    rx: Receiver<Req>,
+    tx: Sender<Resp>,
+    cancel: Arc<Mutex<Option<CancelFn>>>,
+    ctx: egui::Context,
+) {
+    let (client, cancel_fn) = match connect(&conn) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(Resp::ConnectFailed(e));
+            ctx.request_repaint();
+            return;
+        }
+    };
+    if let Ok(mut g) = cancel.lock() {
+        *g = Some(cancel_fn);
+    }
+    let mut w = Worker { conn: conn.clone(), client, tx: tx.clone(), ctx: ctx.clone() };
+    if !conn.startup_commands.trim().is_empty() {
+        let _ = w.q(&conn.startup_commands);
+    }
+    let version = server_version(&mut w.client).unwrap_or_default();
+    let _ = tx.send(Resp::Connected { version });
+    w.ctx.request_repaint();
+    while let Ok(req) = rx.recv() {
+        let resp = w.handle(req);
+        if tx.send(resp).is_err() {
+            break;
+        }
+        w.ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    //! Runs only when TABLECRAFT_TEST_URL points at a scratch database.
+    use super::*;
+    use crate::sql::{build_where, Filter, FilterOp};
+
+    fn wait(h: &DbHandle) -> Resp {
+        loop {
+            match h.rx.recv_timeout(Duration::from_secs(20)).expect("no answer") {
+                Resp::Log { .. } => continue,
+                r => return r,
+            }
+        }
+    }
+
+    #[test]
+    fn live_roundtrip() {
+        let Ok(url) = std::env::var("TABLECRAFT_TEST_URL") else { return };
+        let conn = Connection::from_url(&url).unwrap();
+        let mut h = DbHandle::open(conn, egui::Context::default());
+        assert!(matches!(wait(&h), Resp::Connected { .. }));
+        h.send(Req::Batch {
+            tab: 1,
+            statements: vec![
+                "DROP TABLE IF EXISTS tc_test".into(),
+                "CREATE TABLE tc_test (id serial PRIMARY KEY, body text, n int)".into(),
+                "INSERT INTO tc_test (body, n) SELECT 'row ' || g, g FROM generate_series(1, 50) g".into(),
+            ],
+        });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        let f = vec![Filter { column: "body".into(), op: FilterOp::Contains, value: "ROW 1".into(), ..Default::default() }];
+        let where_sql = build_where(&f, &[], false);
+        h.send(Req::Data {
+            tab: 1,
+            req: DataRequest { schema: "public".into(), table: "tc_test".into(), where_sql, order_sql: "\"n\" DESC".into(), limit: 5, offset: 0, count: true },
+        });
+        match wait(&h) {
+            Resp::Data { result: Ok((r, meta, total, est)), .. } => {
+                assert_eq!(r.rows.len(), 5);
+                assert_eq!(r.rows[0][2].as_deref(), Some("19"));
+                assert_eq!(total, Some(11)); // 1, 10..19
+                assert!(!est);
+                assert_eq!(meta.pk(), vec!["id".to_string()]);
+            }
+            _ => panic!("data failed"),
+        }
+        h.send(Req::Batch {
+            tab: 1,
+            statements: vec![
+                "UPDATE \"public\".\"tc_test\" SET \"body\" = 'it''s' WHERE \"id\" = '1'".into(),
+                "DELETE FROM \"public\".\"tc_test\" WHERE \"id\" = '2'".into(),
+                "INSERT INTO \"public\".\"tc_test\" (\"n\") VALUES ('99')".into(),
+            ],
+        });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        // a failing batch rolls back completely
+        h.send(Req::Batch { tab: 1, statements: vec!["DELETE FROM tc_test".into(), "SELECT 1/0".into()] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Err(_), .. }));
+        h.send(Req::Run { tab: 2, statements: vec!["SELECT count(*), max(n), (SELECT body FROM tc_test WHERE id = 1) FROM tc_test".into()] });
+        match wait(&h) {
+            Resp::Run { results, error: None, .. } => {
+                assert_eq!(results[0].rows[0], vec![Some("50".into()), Some("99".into()), Some("it's".into())]);
+            }
+            _ => panic!("run failed"),
+        }
+        h.send(Req::Structure { tab: 1, schema: "public".into(), table: "tc_test".into() });
+        assert!(matches!(wait(&h), Resp::Structure { result: Ok(_), .. }));
+        h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_test".into()] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "tablecraft"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+egui_extras = { version = "=0.31.1", default-features = false }
+postgres = "0.19"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+png = "0.17"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "=0.30.13"

@@ -1,0 +1,430 @@
+//! SQL text helpers: quoting, statement splitting, filter building and syntax colouring.
+
+use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
+
+pub fn ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+pub fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub fn qualified(schema: &str, name: &str) -> String {
+    format!("{}.{}", ident(schema), ident(name))
+}
+
+/// `'"schema"."table"'::regclass`
+pub fn regclass(schema: &str, name: &str) -> String {
+    format!("{}::regclass", literal(&qualified(schema, name)))
+}
+
+/// Byte ranges of each statement in `text` (without the trailing `;`).
+/// Understands quotes, quoted identifiers, dollar quoting and comments.
+pub fn split_statements(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\'' | b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == c {
+                        if i + 1 < b.len() && b[i + 1] == c {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            b'$' => {
+                // dollar quote tag: $tag$ ... $tag$
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'$' && !(j > i + 1 && b[i + 1].is_ascii_digit()) {
+                    let tag = &text[i..=j];
+                    if let Some(end) = text[j + 1..].find(tag) {
+                        i = j + 1 + end + tag.len();
+                    } else {
+                        i = b.len();
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            b';' => {
+                out.push((start, i));
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push((start, b.len().min(text.len())));
+    out.into_iter()
+        .filter(|(s, e)| !strip_comments(&text[*s..*e]).trim().is_empty())
+        .collect()
+}
+
+fn strip_comments(s: &str) -> String {
+    s.lines()
+        .map(|l| {
+            let t = l.trim_start();
+            if t.starts_with("--") {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The statement under the cursor (byte offset), trimmed.
+pub fn statement_at(text: &str, cursor: usize) -> Option<String> {
+    let stmts = split_statements(text);
+    let mut best = None;
+    for (s, e) in &stmts {
+        if cursor >= *s && cursor <= e + 1 {
+            best = Some((*s, *e));
+            break;
+        }
+    }
+    if best.is_none() {
+        // cursor after the last statement or between: take the closest one before it
+        best = stmts.iter().rev().find(|(s, _)| *s <= cursor).copied();
+    }
+    if best.is_none() {
+        best = stmts.first().copied();
+    }
+    best.map(|(s, e)| text[s..e].trim().to_string())
+}
+
+pub fn all_statements(text: &str) -> Vec<String> {
+    split_statements(text)
+        .into_iter()
+        .map(|(s, e)| text[s..e].trim().to_string())
+        .collect()
+}
+
+// ---------------------------------------------------------------- filters
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilterOp {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    In,
+    NotIn,
+    IsNull,
+    IsNotNull,
+    Between,
+    NotBetween,
+    Like,
+    ILike,
+    Contains,
+    NotContains,
+    HasPrefix,
+    HasSuffix,
+    Raw,
+}
+
+impl FilterOp {
+    pub const ALL: [FilterOp; 19] = [
+        FilterOp::Eq,
+        FilterOp::Ne,
+        FilterOp::Lt,
+        FilterOp::Gt,
+        FilterOp::Le,
+        FilterOp::Ge,
+        FilterOp::In,
+        FilterOp::NotIn,
+        FilterOp::IsNull,
+        FilterOp::IsNotNull,
+        FilterOp::Between,
+        FilterOp::NotBetween,
+        FilterOp::Like,
+        FilterOp::ILike,
+        FilterOp::Contains,
+        FilterOp::NotContains,
+        FilterOp::HasPrefix,
+        FilterOp::HasSuffix,
+        FilterOp::Raw,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterOp::Eq => "=",
+            FilterOp::Ne => "<>",
+            FilterOp::Lt => "<",
+            FilterOp::Gt => ">",
+            FilterOp::Le => "<=",
+            FilterOp::Ge => ">=",
+            FilterOp::In => "IN",
+            FilterOp::NotIn => "NOT IN",
+            FilterOp::IsNull => "IS NULL",
+            FilterOp::IsNotNull => "IS NOT NULL",
+            FilterOp::Between => "BETWEEN",
+            FilterOp::NotBetween => "NOT BETWEEN",
+            FilterOp::Like => "LIKE",
+            FilterOp::ILike => "ILIKE",
+            FilterOp::Contains => "Contains",
+            FilterOp::NotContains => "Not contains",
+            FilterOp::HasPrefix => "Has prefix",
+            FilterOp::HasSuffix => "Has suffix",
+            FilterOp::Raw => "Raw SQL",
+        }
+    }
+    pub fn needs_value(self) -> bool {
+        !matches!(self, FilterOp::IsNull | FilterOp::IsNotNull)
+    }
+    pub fn needs_second(self) -> bool {
+        matches!(self, FilterOp::Between | FilterOp::NotBetween)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Filter {
+    pub enabled: bool,
+    /// Empty = any column.
+    pub column: String,
+    pub op: FilterOp,
+    pub value: String,
+    pub value2: String,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Filter {
+            enabled: true,
+            column: String::new(),
+            op: FilterOp::Contains,
+            value: String::new(),
+            value2: String::new(),
+        }
+    }
+}
+
+fn condition(col_sql: &str, f: &Filter) -> String {
+    let v = &f.value;
+    let text = format!("{col_sql}::text");
+    match f.op {
+        FilterOp::Eq => format!("{col_sql} = {}", literal(v)),
+        FilterOp::Ne => format!("{col_sql} <> {}", literal(v)),
+        FilterOp::Lt => format!("{col_sql} < {}", literal(v)),
+        FilterOp::Gt => format!("{col_sql} > {}", literal(v)),
+        FilterOp::Le => format!("{col_sql} <= {}", literal(v)),
+        FilterOp::Ge => format!("{col_sql} >= {}", literal(v)),
+        FilterOp::In | FilterOp::NotIn => {
+            let list: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(literal)
+                .collect();
+            let list = if list.is_empty() { "NULL".to_string() } else { list.join(", ") };
+            let kw = if f.op == FilterOp::In { "IN" } else { "NOT IN" };
+            format!("{col_sql} {kw} ({list})")
+        }
+        FilterOp::IsNull => format!("{col_sql} IS NULL"),
+        FilterOp::IsNotNull => format!("{col_sql} IS NOT NULL"),
+        FilterOp::Between => format!("{col_sql} BETWEEN {} AND {}", literal(v), literal(&f.value2)),
+        FilterOp::NotBetween => {
+            format!("{col_sql} NOT BETWEEN {} AND {}", literal(v), literal(&f.value2))
+        }
+        FilterOp::Like => format!("{text} LIKE {}", literal(v)),
+        FilterOp::ILike => format!("{text} ILIKE {}", literal(v)),
+        FilterOp::Contains => format!("{text} ILIKE {}", literal(&format!("%{v}%"))),
+        FilterOp::NotContains => format!("{text} NOT ILIKE {}", literal(&format!("%{v}%"))),
+        FilterOp::HasPrefix => format!("{text} ILIKE {}", literal(&format!("{v}%"))),
+        FilterOp::HasSuffix => format!("{text} ILIKE {}", literal(&format!("%{v}"))),
+        FilterOp::Raw => format!("({v})"),
+    }
+}
+
+/// Builds the WHERE clause body (without `WHERE`) or an empty string.
+pub fn build_where(filters: &[Filter], columns: &[String], use_or: bool) -> String {
+    let mut parts = Vec::new();
+    for f in filters.iter().filter(|f| f.enabled) {
+        if f.op.needs_value() && f.value.is_empty() && f.op != FilterOp::Eq {
+            continue;
+        }
+        if f.op == FilterOp::Raw {
+            if !f.value.trim().is_empty() {
+                parts.push(condition("", f));
+            }
+            continue;
+        }
+        if f.column.is_empty() {
+            if columns.is_empty() {
+                continue;
+            }
+            let any: Vec<String> = columns
+                .iter()
+                .map(|c| {
+                    // compare as text so every column type accepts the value
+                    let mut ff = f.clone();
+                    let c_sql = format!("{}::text", ident(c));
+                    if matches!(ff.op, FilterOp::Lt | FilterOp::Gt | FilterOp::Le | FilterOp::Ge) {
+                        ff.op = FilterOp::Eq;
+                    }
+                    condition(&c_sql, &ff)
+                })
+                .collect();
+            parts.push(format!("({})", any.join(" OR ")));
+        } else {
+            parts.push(condition(&ident(&f.column), f));
+        }
+    }
+    parts.join(if use_or { " OR " } else { " AND " })
+}
+
+// ---------------------------------------------------------------- syntax colouring
+
+const KEYWORDS: &[&str] = &[
+    "ADD", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC", "BEGIN", "BETWEEN", "BY",
+    "CASCADE", "CASE", "CAST", "CHECK", "COLUMN", "COMMIT", "CONSTRAINT", "CREATE", "CROSS",
+    "DATABASE", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DO", "DROP", "ELSE", "END", "EXCEPT",
+    "EXISTS", "EXPLAIN", "EXTENSION", "FALSE", "FETCH", "FOR", "FOREIGN", "FROM", "FULL",
+    "FUNCTION", "GRANT", "GROUP", "HAVING", "IF", "ILIKE", "IN", "INDEX", "INNER", "INSERT",
+    "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LANGUAGE", "LATERAL", "LEFT", "LIKE", "LIMIT",
+    "MATERIALIZED", "NOT", "NULL", "OFFSET", "ON", "OR", "ORDER", "OUTER", "OVER", "PARTITION",
+    "PRIMARY", "REFERENCES", "REPLACE", "RETURNING", "RETURNS", "REVOKE", "RIGHT", "ROLLBACK",
+    "SCHEMA", "SELECT", "SEQUENCE", "SET", "SHOW", "TABLE", "THEN", "TO", "TRIGGER", "TRUE",
+    "TRUNCATE", "UNION", "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES", "VIEW", "WHEN", "WHERE",
+    "WINDOW", "WITH",
+];
+
+const FUNCTIONS: &[&str] = &[
+    "AVG", "COALESCE", "COUNT", "MAX", "MIN", "NOW", "NULLIF", "SUM", "LOWER", "UPPER", "LENGTH",
+    "ROUND", "STRING_AGG", "ARRAY_AGG", "JSON_AGG", "JSONB_AGG", "TO_CHAR", "DATE_TRUNC",
+    "EXTRACT", "ROW_NUMBER", "RANK", "SUBSTRING", "TRIM", "CONCAT", "GREATEST", "LEAST",
+];
+
+pub struct SqlColors {
+    pub text: Color32,
+    pub keyword: Color32,
+    pub function: Color32,
+    pub string: Color32,
+    pub number: Color32,
+    pub comment: Color32,
+    pub ident: Color32,
+}
+
+pub fn highlight(src: &str, font: FontId, c: &SqlColors) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let fmt = |color: Color32| TextFormat { font_id: font.clone(), color, ..Default::default() };
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        let ch = b[i];
+        let color;
+        if ch == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            color = c.comment;
+        } else if ch == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            color = c.comment;
+        } else if ch == b'\'' || ch == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != ch {
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            color = if ch == b'\'' { c.string } else { c.ident };
+        } else if ch.is_ascii_digit() {
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                i += 1;
+            }
+            color = c.number;
+        } else if ch.is_ascii_alphabetic() || ch == b'_' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let w = src[start..i].to_ascii_uppercase();
+            color = if KEYWORDS.binary_search(&w.as_str()).is_ok() {
+                c.keyword
+            } else if FUNCTIONS.contains(&w.as_str()) {
+                c.function
+            } else {
+                c.text
+            };
+        } else {
+            // advance one UTF-8 character
+            i += src[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            color = c.text;
+        }
+        job.append(&src[start..i], 0.0, fmt(color));
+    }
+    job
+}
+
+#[cfg(test)]
+pub fn keywords_sorted() -> bool {
+    KEYWORDS.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Quote a value for a CSV file.
+pub fn csv_field(v: Option<&str>) -> String {
+    match v {
+        None => String::new(),
+        Some(s) if s.contains([',', '"', '\n', '\r']) => format!("\"{}\"", s.replace('"', "\"\"")),
+        Some(s) => s.to_string(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn egui_unused(_: &egui::Context) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keywords_are_sorted() {
+        assert!(keywords_sorted());
+    }
+
+    #[test]
+    fn splits_statements() {
+        let s = "select 1; select ';' ; -- c;\n select $$a;b$$; ";
+        let all = all_statements(s);
+        assert_eq!(all, vec!["select 1", "select ';'", "-- c;\n select $$a;b$$"]);
+        assert_eq!(statement_at(s, 12).unwrap(), "select ';'");
+    }
+
+    #[test]
+    fn builds_filters() {
+        let f = vec![Filter { column: "name".into(), op: FilterOp::Contains, value: "o'k".into(), ..Default::default() }];
+        assert_eq!(build_where(&f, &[], false), "\"name\"::text ILIKE '%o''k%'");
+    }
+}

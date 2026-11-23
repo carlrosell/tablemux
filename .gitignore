@@ -1,0 +1,7 @@
+# Track only the app source; everything else here is local build-tool and agent state.
+/*
+!/.gitignore
+!/app/
+
+/app/target/
+.DS_Store
