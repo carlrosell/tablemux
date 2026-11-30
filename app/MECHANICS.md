@@ -47,9 +47,9 @@ original's PostgreSQL framework queries. Read-only in this version.
 ## Look
 | Value | Number | Source |
 |---|---|---|
-| Data font size | 11 pt (drawn at 12 in egui, which renders smaller) | preference `DataFontSize` |
+| Data font size | 11 pt (drawn at 12.5 in egui, which renders smaller) | preference `DataFontSize` |
 | SQL font size | 11 pt (drawn at 12.5) | `SQLFontSize` |
 | Sidebar font size | 13 pt | `LeftSidebarFontSize` |
-| Row padding | 12 → row height 23 | `DataRowPadding`; height formula estimated |
+| Row padding | 12 → row height 27 (11 + 12 + 4 for the roomier redesign) | `DataRowPadding`; height formula estimated |
 | Alternating rows | on | `DisableAlternatingRows = 0` |
-| Theme | light | `ThemeKitTheme = LightTheme` |
+| Theme | light in the original; the rebuild opens in dark and has a light/dark switch (the person asked for a premium redesign) | `ThemeKitTheme = LightTheme` |

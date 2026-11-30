@@ -1,7 +1,7 @@
 //! Spreadsheet-like grid for rows: selection, inline editing, sorting and a cell menu.
 
-use crate::theme::Theme;
-use eframe::egui::{self, Align, Key, Layout, RichText, Sense, TextEdit};
+use crate::theme::{Theme};
+use eframe::egui::{self, Align, Align2, CornerRadius, FontId, Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit};
 use egui_extras::{Column, TableBuilder};
 
 #[derive(Clone, PartialEq)]
@@ -78,19 +78,34 @@ impl<'a> Grid<'a> {
     ) -> Vec<GridEvent> {
         let mut events = Vec::new();
         let row_h = theme.row_height;
-        let font = egui::FontId::proportional(theme.data_font);
+        let font = FontId::proportional(theme.data_font);
+        let mono = FontId::monospace(theme.data_font - 0.5);
         let editable = self.editable;
 
+        // Column widths live in memory per grid, keyed by column name, so they survive
+        // reloads and paging. Each header has its own drag handle on its right edge;
+        // double-clicking the handle fits the column to its content, like a spreadsheet.
+        let widths_id = egui::Id::new(("grid-widths", self.id));
+        let mut widths: std::collections::HashMap<String, f32> =
+            ui.data(|d| d.get_temp(widths_id)).unwrap_or_default();
+        let current: Vec<f32> = self
+            .columns
+            .iter()
+            .map(|c| *widths.entry(c.name.clone()).or_insert_with(|| default_width(c)))
+            .collect();
+        let mut resize: Option<(usize, f32)> = None;
+        let mut autofit: Option<usize> = None;
+
         ui.push_id(self.id, |ui| {
-        egui::ScrollArea::horizontal()
-            .id_salt((self.id, "h"))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            // No drawing outside a cell or the scrolled body: otherwise rows peek a few
+            // pixels over the header while scrolling.
+            ui.visuals_mut().clip_rect_margin = 0.0;
+            egui::ScrollArea::horizontal().id_salt((self.id, "h")).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let mut tb = TableBuilder::new(ui)
                     .id_salt(self.id)
                     .striped(theme.striped)
-                    .resizable(true)
+                    .resizable(false)
                     .sense(Sense::click())
                     .cell_layout(Layout::left_to_right(Align::Center))
                     .min_scrolled_height(0.0)
@@ -99,67 +114,107 @@ impl<'a> Grid<'a> {
                 if let Some(r) = state.scroll_to.take() {
                     tb = tb.scroll_to_row(r, None);
                 }
-                if self.row_numbers {
-                    tb = tb.column(Column::exact(46.0));
+                // Testing aid: TABLECRAFT_TEST_SCROLL=<points> starts the rows scrolled that far.
+                if let Some(off) = std::env::var("TABLECRAFT_TEST_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    tb = tb.vertical_scroll_offset(off);
                 }
-                for c in self.columns {
-                    let w = (c.name.len() as f32 * 7.5 + 40.0).clamp(80.0, 220.0);
-                    tb = tb.column(Column::initial(w).at_least(36.0).clip(true));
+                if self.row_numbers {
+                    tb = tb.column(Column::exact(52.0));
+                }
+                for w in &current {
+                    tb = tb.column(Column::exact(*w).clip(true));
                 }
                 tb = tb.column(Column::remainder().at_least(10.0));
 
-                tb.header(theme.row_height + 2.0, |mut h| {
+                let header_h = row_h + 8.0;
+                tb.header(header_h, |mut h| {
+                    let paint_head = |ui: &mut egui::Ui| {
+                        let rect = ui.max_rect().expand2(egui::vec2(0.0, 0.0));
+                        ui.painter().rect_filled(rect, 0.0, theme.header_bg);
+                        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, theme.grid_line));
+                        rect
+                    };
                     if self.row_numbers {
                         h.col(|ui| {
-                            ui.painter().rect_filled(ui.max_rect(), 0.0, theme.header_bg);
+                            let r = paint_head(ui);
+                            ui.painter().vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0_f32, theme.grid_line_soft));
                         });
                     }
                     for (i, c) in self.columns.iter().enumerate() {
                         h.col(|ui| {
-                            let rect = ui.max_rect();
-                            ui.painter().rect_filled(rect, 0.0, theme.header_bg);
-                            ui.painter().vline(rect.right(), rect.y_range(), egui::Stroke::new(1.0_f32, theme.grid_line));
-                            ui.add_space(6.0);
-                            let arrow = match c.sort {
-                                Some(true) => " ▲",
-                                Some(false) => " ▼",
-                                None => "",
-                            };
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(format!("{}{}", c.name, arrow))
-                                            .font(font.clone())
-                                            .strong()
-                                            .color(theme.text),
-                                    )
-                                    .sense(Sense::click())
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!("{}\n{}\nClick to sort", c.name, c.type_name));
+                            let rect = paint_head(ui);
+                            ui.painter().vline(rect.right() - 0.5, rect.shrink2(egui::vec2(0.0, 8.0)).y_range(), Stroke::new(1.0_f32, theme.grid_line));
+                            let resp = ui.interact(rect, ui.id().with(("head", i)), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, 0.0, theme.hover);
+                            }
+                            let name_g = ui.painter().layout_no_wrap(c.name.clone(), FontId::proportional(theme.data_font), theme.text);
+                            let mut x = rect.left() + 10.0;
+                            let y = rect.center().y;
+                            let clip = ui.painter().with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
+                            clip.galley(egui::pos2(x, y - name_g.size().y / 2.0), name_g.clone(), theme.text);
+                            x += name_g.size().x + 6.0;
+                            if !c.type_name.is_empty() {
+                                let short: String = short_type(&c.type_name);
+                                clip.text(egui::pos2(x, y + 0.5), Align2::LEFT_CENTER, short, FontId::monospace(10.0), theme.faint);
+                            }
+                            if let Some(asc) = c.sort {
+                                let ic = egui::pos2(rect.right() - 14.0, y);
+                                ui.painter().rect_filled(Rect::from_center_size(ic, egui::vec2(18.0, 18.0)), CornerRadius::same(5), theme.accent_soft);
+                                let st = Stroke::new(1.5_f32, theme.accent);
+                                let d = if asc { -1.0 } else { 1.0 };
+                                ui.painter().line_segment([ic + egui::vec2(-3.5, -1.8 * d), ic + egui::vec2(0.0, 1.8 * d)], st);
+                                ui.painter().line_segment([ic + egui::vec2(0.0, 1.8 * d), ic + egui::vec2(3.5, -1.8 * d)], st);
+                            }
+                            let resp = resp.on_hover_text(format!("{}  ·  {}\nClick to sort", c.name, if c.type_name.is_empty() { "—" } else { &c.type_name }));
                             if resp.clicked() {
                                 events.push(GridEvent::SortBy(i));
+                            }
+                            // the divider on the right edge: drag to resize, double-click to fit
+                            let handle = Rect::from_min_max(egui::pos2(rect.right() - 6.0, rect.top()), egui::pos2(rect.right() + 1.0, rect.bottom()));
+                            let h_resp = ui.interact(handle, ui.id().with(("col-resize", i)), Sense::click_and_drag());
+                            if h_resp.hovered() || h_resp.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                                ui.painter().vline(rect.right() - 1.0, rect.y_range(), Stroke::new(2.0_f32, theme.accent));
+                            }
+                            if h_resp.dragged() {
+                                let dx = h_resp.drag_delta().x;
+                                if dx != 0.0 {
+                                    resize = Some((i, (current[i] + dx).clamp(MIN_WIDTH, MAX_WIDTH)));
+                                }
+                            }
+                            if h_resp.double_clicked() {
+                                autofit = Some(i);
                             }
                         });
                     }
                     h.col(|ui| {
-                        ui.painter().rect_filled(ui.max_rect(), 0.0, theme.header_bg);
+                        paint_head(ui);
                     });
                 })
                 .body(|body| {
                     body.rows(row_h, self.n_rows, |mut row| {
                         let r = row.index();
-                        row.set_selected(state.row == Some(r));
+                        let selected_row = state.row == Some(r);
+                        row.set_selected(selected_row);
                         if self.row_numbers {
                             let (_, resp) = row.col(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(format!("{}", self.first_row_number + r as u64 + 1))
-                                            .font(font.clone())
-                                            .color(theme.muted),
+                                let rect = ui.max_rect();
+                                ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0_f32, theme.grid_line_soft));
+                                if selected_row {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(rect.min, egui::vec2(2.5, rect.height())),
+                                        0.0,
+                                        theme.accent,
                                     );
-                                });
+                                }
+                                ui.painter().text(
+                                    egui::pos2(rect.right() - 10.0, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    format!("{}", self.first_row_number + r as u64 + 1),
+                                    FontId::monospace(10.5),
+                                    if selected_row { theme.accent } else { theme.faint },
+                                );
                             });
                             if resp.clicked() {
                                 state.row = Some(r);
@@ -181,27 +236,29 @@ impl<'a> Grid<'a> {
                                 if let Some(bg) = bg {
                                     ui.painter().rect_filled(rect, 0.0, bg);
                                 }
+                                if mark == Mark::Modified {
+                                    ui.painter().rect_filled(Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0.0, theme.warning);
+                                }
+                                ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0_f32, theme.grid_line_soft));
                                 if state.row == Some(r) && state.col == Some(c) && state.editing.is_none() {
                                     ui.painter().rect_stroke(
                                         rect.shrink(1.0),
-                                        0.0,
-                                        egui::Stroke::new(1.5_f32, theme.accent),
-                                        egui::StrokeKind::Inside,
+                                        CornerRadius::same(3),
+                                        Stroke::new(1.5_f32, theme.accent),
+                                        StrokeKind::Inside,
                                     );
                                 }
-                                ui.painter().vline(
-                                    rect.right(),
-                                    rect.y_range(),
-                                    egui::Stroke::new(1.0_f32, theme.grid_line_soft),
-                                );
                                 let is_editing = matches!(&state.editing, Some((er, ec, _)) if *er == r && *ec == c);
                                 if is_editing {
                                     if let Some((_, _, buf)) = &mut state.editing {
+                                        ui.painter().rect_filled(rect, 0.0, theme.input_bg);
+                                        ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(3), Stroke::new(1.5_f32, theme.accent), StrokeKind::Inside);
                                         let te = ui.add(
                                             TextEdit::singleline(buf)
                                                 .font(font.clone())
+                                                .frame(false)
                                                 .desired_width(f32::INFINITY)
-                                                .margin(egui::vec2(4.0, 2.0)),
+                                                .margin(egui::vec2(10.0, 2.0)),
                                         );
                                         if !state.edit_focus_set {
                                             te.request_focus();
@@ -216,37 +273,45 @@ impl<'a> Grid<'a> {
                                         }
                                     }
                                 } else {
-                                    ui.add_space(6.0);
                                     let numeric = self.columns[c].numeric;
-                                    let (text, color, italic) = match &value {
-                                        Cell::Null => ("NULL".to_string(), theme.null_text, false),
-                                        Cell::Default => ("DEFAULT".to_string(), theme.null_text, true),
+                                    let deleted = mark == Mark::Deleted;
+                                    match &value {
+                                        Cell::Null | Cell::Default => {
+                                            let label = if value == Cell::Null { "NULL" } else { "DEFAULT" };
+                                            let pos = if numeric {
+                                                egui::pos2(rect.right() - 10.0, rect.center().y)
+                                            } else {
+                                                egui::pos2(rect.left() + 10.0, rect.center().y)
+                                            };
+                                            ui.painter().text(
+                                                pos,
+                                                if numeric { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                                                label,
+                                                FontId::monospace(10.0),
+                                                theme.null_text,
+                                            );
+                                        }
                                         Cell::Text(s) => {
                                             let first = s.lines().next().unwrap_or("");
                                             let mut t: String = first.chars().take(300).collect();
                                             if t.len() < s.len() {
                                                 t.push('…');
                                             }
-                                            let selected = state.row == Some(r);
-                                            let _ = selected;
-                                            let color = if mark == Mark::Deleted { theme.muted } else { theme.text };
-                                            (t, color, false)
+                                            let color = if deleted { theme.faint } else { theme.text };
+                                            let mut rt = RichText::new(t).font(if numeric { mono.clone() } else { font.clone() }).color(color);
+                                            if deleted {
+                                                rt = rt.strikethrough();
+                                            }
+                                            if numeric {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.add_space(10.0);
+                                                    ui.add(egui::Label::new(rt).truncate().selectable(false));
+                                                });
+                                            } else {
+                                                ui.add_space(10.0);
+                                                ui.add(egui::Label::new(rt).truncate().selectable(false));
+                                            }
                                         }
-                                    };
-                                    let mut rt = RichText::new(text).font(font.clone()).color(color);
-                                    if italic {
-                                        rt = rt.italics();
-                                    }
-                                    if mark == Mark::Deleted {
-                                        rt = rt.strikethrough();
-                                    }
-                                    if numeric {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.add_space(6.0);
-                                            ui.add(egui::Label::new(rt).truncate().selectable(false));
-                                        });
-                                    } else {
-                                        ui.add(egui::Label::new(rt).truncate().selectable(false));
                                     }
                                 }
                             });
@@ -257,7 +322,7 @@ impl<'a> Grid<'a> {
                             if cancel {
                                 state.editing = None;
                             }
-                            if resp.clicked() {
+                            if resp.clicked() || resp.secondary_clicked() {
                                 state.row = Some(r);
                                 state.col = Some(c);
                             }
@@ -268,12 +333,8 @@ impl<'a> Grid<'a> {
                                 };
                                 state.start_edit(r, c, t);
                             }
-                            if resp.secondary_clicked() {
-                                state.row = Some(r);
-                                state.col = Some(c);
-                            }
                             resp.context_menu(|ui| {
-                                ui.set_min_width(190.0);
+                                ui.set_min_width(210.0);
                                 if ui.button("Copy cell value").clicked() {
                                     events.push(GridEvent::CopyCell(r, c));
                                     ui.close_menu();
@@ -286,7 +347,7 @@ impl<'a> Grid<'a> {
                                     events.push(GridEvent::CopyRowInsert(r));
                                     ui.close_menu();
                                 }
-                                if ui.button("Quick filter with this value").clicked() {
+                                if ui.button("Filter by this value").clicked() {
                                     events.push(GridEvent::QuickFilter { col: c, value: value.clone() });
                                     ui.close_menu();
                                 }
@@ -313,7 +374,7 @@ impl<'a> Grid<'a> {
                                         events.push(GridEvent::DuplicateRow(r));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Delete row").clicked() {
+                                    if ui.button(RichText::new("Delete row").color(theme.error)).clicked() {
                                         events.push(GridEvent::DeleteRow(r));
                                         ui.close_menu();
                                     }
@@ -325,6 +386,81 @@ impl<'a> Grid<'a> {
                 });
             });
         });
+
+        if let Some((i, w)) = resize {
+            widths.insert(self.columns[i].name.clone(), w);
+        }
+        // Testing aid: TABLECRAFT_TEST_AUTOFIT fits every column, as if each divider was double-clicked.
+        if std::env::var_os("TABLECRAFT_TEST_AUTOFIT").is_some() {
+            for i in 0..self.columns.len() {
+                let w = self.fit_width(ui, theme, i, cell);
+                widths.insert(self.columns[i].name.clone(), w);
+            }
+        }
+        if let Some(i) = autofit {
+            let w = self.fit_width(ui, theme, i, cell);
+            widths.insert(self.columns[i].name.clone(), w);
+        }
+        ui.data_mut(|d| d.insert_temp(widths_id, widths));
         events
     }
+
+    /// The width that shows column `c`'s header and every cell (first line, up to the
+    /// same 300 characters the grid shows) without cutting them off.
+    fn fit_width(&self, ui: &egui::Ui, theme: &Theme, c: usize, cell: &dyn Fn(usize, usize) -> (Cell, Mark)) -> f32 {
+        let col = &self.columns[c];
+        let font = FontId::proportional(theme.data_font);
+        let mono = FontId::monospace(theme.data_font - 0.5);
+        let measure = |text: &str, f: &FontId| ui.painter().layout_no_wrap(text.to_string(), f.clone(), theme.text).size().x;
+        let mut w = measure(&col.name, &font) + 20.0;
+        if !col.type_name.is_empty() {
+            w += 6.0 + measure(&short_type(&col.type_name), &FontId::monospace(10.0));
+        }
+        if col.sort.is_some() {
+            w += 24.0;
+        }
+        for r in 0..self.n_rows.min(5000) {
+            let cw = match cell(r, c).0 {
+                Cell::Null => measure("NULL", &FontId::monospace(10.0)),
+                Cell::Default => measure("DEFAULT", &FontId::monospace(10.0)),
+                Cell::Text(s) => {
+                    let first: String = s.lines().next().unwrap_or("").chars().take(300).collect();
+                    measure(&first, if col.numeric { &mono } else { &font })
+                }
+            } + 22.0;
+            w = w.max(cw);
+        }
+        w.clamp(MIN_WIDTH, MAX_WIDTH).ceil()
+    }
+}
+
+const MIN_WIDTH: f32 = 44.0;
+const MAX_WIDTH: f32 = 900.0;
+
+fn default_width(c: &GridCol) -> f32 {
+    let chars = c.name.chars().count() as f32 + c.type_name.chars().count().min(14) as f32 * 0.75;
+    (chars * 7.2 + 44.0).clamp(90.0, 260.0)
+}
+
+/// Short form of a Postgres type for column headers.
+pub fn short_type(t: &str) -> String {
+    let t = t.trim();
+    let map = [
+        ("timestamp with time zone", "timestamptz"),
+        ("timestamp without time zone", "timestamp"),
+        ("time with time zone", "timetz"),
+        ("character varying", "varchar"),
+        ("double precision", "float8"),
+        ("integer", "int4"),
+        ("bigint", "int8"),
+        ("smallint", "int2"),
+        ("boolean", "bool"),
+        ("character", "char"),
+    ];
+    for (long, short) in map {
+        if let Some(rest) = t.strip_prefix(long) {
+            return format!("{short}{rest}");
+        }
+    }
+    t.to_string()
 }

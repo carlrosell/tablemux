@@ -8,6 +8,13 @@ mod theme;
 use eframe::egui;
 use std::path::PathBuf;
 
+/// Testing aid: TABLECRAFT_TEST_SIZE=900x600 opens the window at that size.
+fn test_size() -> Option<[f32; 2]> {
+    let v = std::env::var("TABLECRAFT_TEST_SIZE").ok()?;
+    let (w, h) = v.split_once('x')?;
+    Some([w.parse().ok()?, h.parse().ok()?])
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let shot = args
@@ -18,7 +25,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Tablecraft")
-        .with_inner_size([1280.0, 800.0])
+        .with_inner_size(test_size().unwrap_or([1280.0, 800.0]))
         .with_min_inner_size([760.0, 480.0]);
     if shot.is_some() {
         viewport = viewport.with_active(false);

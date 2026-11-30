@@ -58,6 +58,7 @@ pub enum SslMode {
 }
 
 impl SslMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             SslMode::Disable => "DISABLE",
@@ -213,6 +214,28 @@ pub fn new_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{:X}", n)
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("Tablecraft").join("prefs.json"))
+}
+
+/// Dark appearance unless the person switched to light.
+pub fn load_dark_pref() -> bool {
+    prefs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("dark").and_then(|d| d.as_bool()))
+        .unwrap_or(true)
+}
+
+pub fn save_dark_pref(dark: bool) {
+    if let Some(p) = prefs_path() {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, serde_json::json!({ "dark": dark }).to_string());
+    }
 }
 
 pub struct Store {
