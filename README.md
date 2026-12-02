@@ -20,8 +20,8 @@ ships as a single ~3.5 MB download.
 
 - **Connections:** save connections with a name, colour and tag (local, development,
   testing, staging, production), or paste a `postgres://` URL to fill the form.
-  Supports SSL (disable / preferred / required) and startup commands that run right
-  after connecting.
+  Supports SSL from off to verify-full (checked against the Mac's trusted certificates
+  or your provider's CA file) and startup commands that run right after connecting.
 - **SSH tunnels:** reach databases behind a bastion host. TableMux uses your Mac's
   `ssh`, so `~/.ssh/config` names, the SSH agent, keys and `known_hosts` all work as
   they do in Terminal.
@@ -136,4 +136,3 @@ the **Open Anyway** prompt on first launch.
 - Only Apple Silicon Macs get a prebuilt app.
 - Table structure is read-only.
 - Rows can only be edited or deleted in tables with a primary key.
-- SSL modes `verify-ca` and `verify-full` aren't supported yet.

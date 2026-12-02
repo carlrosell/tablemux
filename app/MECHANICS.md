@@ -11,9 +11,14 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | Password modes | save in Keychain, ask every time, no password |
 | Saved passwords | macOS Keychain, service "TableMux", account = connection id (SSH: id + ":ssh"); connections.json holds none |
 | Passwords from older versions | moved from connections.json to the Keychain on first start; one that can't be moved stays in the file |
-| SSL modes | disable / preferred / required (verify-ca and verify-full are not in this version) |
+| SSL modes | disable / preferred / required / verify-ca / verify-full |
+| Preferred, required | encrypt without checking the certificate (as libpq does) |
+| Verify CA | the certificate must be signed by a trusted CA; the host name isn't checked |
+| Verify full | as verify CA, and the certificate must list the host name |
+| Root certificate | PEM (one or a bundle) or DER file; when set, only it is trusted; empty = the Mac's trusted certificates |
+| Verify full over SSH | checks the database host name, not 127.0.0.1 |
 | Bootstrap commands | run right after connecting |
-| Import from URL | a postgres:// address fills the form |
+| Import from URL | a postgres:// address fills the form, including sslmode and sslrootcert |
 | Default port | 5432 |
 | SSH tunnel | runs the Mac's `ssh`, so ~/.ssh/config, the SSH agent, keys and known_hosts apply |
 | SSH host, port, user | empty port or user = ssh's default or ~/.ssh/config |

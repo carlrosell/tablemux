@@ -56,6 +56,10 @@ pub enum SslMode {
     #[default]
     Prefer,
     Require,
+    /// Encrypt and check the certificate was signed by a trusted CA.
+    VerifyCa,
+    /// Also check the certificate is for the host being connected to.
+    VerifyFull,
 }
 
 impl SslMode {
@@ -65,7 +69,13 @@ impl SslMode {
             SslMode::Disable => "DISABLE",
             SslMode::Prefer => "PREFERRED",
             SslMode::Require => "REQUIRED",
+            SslMode::VerifyCa => "VERIFY-CA",
+            SslMode::VerifyFull => "VERIFY-FULL",
         }
+    }
+    /// Whether the server certificate is checked.
+    pub fn verifies(self) -> bool {
+        matches!(self, SslMode::VerifyCa | SslMode::VerifyFull)
     }
 }
 
@@ -100,6 +110,9 @@ pub struct Connection {
     pub password_mode: PasswordMode,
     pub database: String,
     pub ssl_mode: SslMode,
+    /// CA certificate file (PEM or DER) for the verify modes; empty = the Mac's
+    /// trusted certificates.
+    pub ssl_root_cert: String,
     pub show_system_schemas: bool,
     pub startup_commands: String,
     /// 0 = default (DEFAULT_ROW_LIMIT).
@@ -121,6 +134,7 @@ impl Default for Connection {
             password_mode: PasswordMode::Store,
             database: String::new(),
             ssl_mode: SslMode::Prefer,
+            ssl_root_cert: String::new(),
             show_system_schemas: false,
             startup_commands: String::new(),
             limit_rows: 0,
@@ -242,9 +256,13 @@ impl Connection {
                 if k == "sslmode" {
                     c.ssl_mode = match v {
                         "disable" | "allow" => SslMode::Disable,
-                        "require" | "verify-ca" | "verify-full" => SslMode::Require,
+                        "require" => SslMode::Require,
+                        "verify-ca" => SslMode::VerifyCa,
+                        "verify-full" => SslMode::VerifyFull,
                         _ => SslMode::Prefer,
                     };
+                } else if k == "sslrootcert" && v != "system" {
+                    c.ssl_root_cert = percent_decode(v);
                 }
             }
         }
@@ -493,5 +511,10 @@ mod tests {
         assert_eq!(c.port, 6543);
         assert_eq!(c.database, "shop");
         assert_eq!(c.ssl_mode, SslMode::Require);
+        let c = Connection::from_url("postgresql://h/db?sslmode=verify-full&sslrootcert=%7E/rds.pem").unwrap();
+        assert_eq!(c.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(c.ssl_root_cert, "~/rds.pem");
+        let c = Connection::from_url("postgresql://h/db?sslrootcert=system&sslmode=verify-ca").unwrap();
+        assert_eq!((c.ssl_mode, c.ssl_root_cert.as_str()), (SslMode::VerifyCa, ""));
     }
 }

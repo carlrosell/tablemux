@@ -27,6 +27,7 @@ pub struct App {
     /// Testing aid: (table to open, SQL to run, view) once connected.
     test_open: Option<(String, String, String)>,
     frame: u64,
+    shot_requested: bool,
 }
 
 #[derive(Default)]
@@ -240,8 +241,12 @@ impl App {
             if let (Some(f), "ssh") = (&mut welcome.form, v.as_str()) {
                 f.conn.ssh = Ssh { enabled: true, host: "bastion.example.com".into(), user: "deploy".into(), key_file: "~/.ssh/id_ed25519".into(), ..Default::default() };
             }
+            if let (Some(f), "ssl") = (&mut welcome.form, v.as_str()) {
+                f.conn.ssl_mode = SslMode::VerifyFull;
+                f.conn.ssl_root_cert = "~/certs/global-bundle.pem".into();
+            }
         }
-        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0 }
+        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0, shot_requested: false }
     }
 
     fn connect(&mut self, ctx: &egui::Context, mut conn: Connection) {
@@ -257,7 +262,11 @@ impl App {
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };
         ctx.request_repaint();
-        if self.frame == 120 {
+        // wait for connecting and loading to finish (up to frame 600) so slow setups such
+        // as SSH tunnels are captured in their final state
+        let busy = self.ws.as_ref().is_some_and(|w| w.status == Status::Connecting || w.db.pending > 0);
+        if !self.shot_requested && self.frame >= 120 && (!busy || self.frame >= 600) {
+            self.shot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         let image = ctx.input(|i| {
@@ -271,7 +280,7 @@ impl App {
                 eprintln!("could not save screenshot: {e}");
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if self.frame > 900 {
+        } else if self.frame > 1500 {
             eprintln!("screenshot never arrived");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -792,8 +801,37 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
             ui.label(section_label("Options", theme));
             ui.add_space(6.0);
             form_row(ui, theme, "SSL", |ui| {
-                segmented(ui, theme, &mut c.ssl_mode, &[(SslMode::Disable, "Off"), (SslMode::Prefer, "Preferred"), (SslMode::Require, "Required")]);
+                segmented(
+                    ui,
+                    theme,
+                    &mut c.ssl_mode,
+                    &[
+                        (SslMode::Disable, "Off"),
+                        (SslMode::Prefer, "Preferred"),
+                        (SslMode::Require, "Required"),
+                        (SslMode::VerifyCa, "Verify CA"),
+                        (SslMode::VerifyFull, "Verify full"),
+                    ],
+                );
             });
+            if c.ssl_mode.verifies() {
+                form_row(ui, theme, "Root certificate", |ui| {
+                    ui.add(field(&mut c.ssl_root_cert, "The Mac's trusted certificates", fw));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(118.0 + ui.spacing().item_spacing.x);
+                    ui.label(
+                        RichText::new(if c.ssl_mode == SslMode::VerifyFull {
+                            "Checks the certificate is signed by this CA and lists the host name."
+                        } else {
+                            "Checks the certificate is signed by this CA. A path like ~/certs/ca.pem."
+                        })
+                        .size(12.0)
+                        .color(theme.muted),
+                    );
+                });
+                ui.add_space(4.0);
+            }
             form_row(ui, theme, "Rows per page", |ui| {
                 if ui.add(field(&mut form.limit_text, "1000", 90.0)).changed() {
                     c.limit_rows = form.limit_text.trim().parse().unwrap_or(0);

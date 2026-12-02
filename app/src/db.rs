@@ -160,11 +160,24 @@ impl DbHandle {
     }
 }
 
-fn config(c: &Connection) -> Config {
+/// `tunnel_port`: connect to 127.0.0.1 on that port instead of the host. The host name
+/// is still used to check the certificate, so verify-full works through a tunnel.
+fn config(c: &Connection, tunnel_port: Option<u16>) -> Config {
+    let host = if c.host.trim().is_empty() { "127.0.0.1" } else { c.host.trim() };
     let mut cfg = Config::new();
-    cfg.host(if c.host.trim().is_empty() { "127.0.0.1" } else { c.host.trim() })
-        .port(c.port)
-        .user(if c.user.is_empty() { "postgres" } else { &c.user })
+    match tunnel_port {
+        None => {
+            cfg.host(host).port(c.port);
+        }
+        Some(port) if host.starts_with('/') => {
+            // a socket on the SSH server: no TLS, so no name to keep
+            cfg.host("127.0.0.1").port(port);
+        }
+        Some(port) => {
+            cfg.host(host).hostaddr(std::net::IpAddr::from([127, 0, 0, 1])).port(port);
+        }
+    }
+    cfg.user(if c.user.is_empty() { "postgres" } else { &c.user })
         .dbname(&c.database_or_default())
         .application_name("TableMux")
         .connect_timeout(Duration::from_secs(10));
@@ -174,39 +187,77 @@ fn config(c: &Connection) -> Config {
     cfg
 }
 
-fn tls() -> Result<postgres_native_tls::MakeTlsConnector, String> {
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .danger_accept_invalid_hostnames(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+/// TLS settings for a connection. Preferred and Required encrypt without checking the
+/// certificate, like libpq; the verify modes check it.
+fn tls(c: &Connection) -> Result<postgres_native_tls::MakeTlsConnector, String> {
+    let mut b = native_tls::TlsConnector::builder();
+    if c.ssl_mode.verifies() {
+        let path = c.ssl_root_cert.trim();
+        if !path.is_empty() {
+            for cert in read_certificates(path)? {
+                b.add_root_certificate(cert);
+            }
+            // trust only the given CA, as libpq does with sslrootcert
+            b.disable_built_in_roots(true);
+        }
+        b.danger_accept_invalid_hostnames(c.ssl_mode == SslMode::VerifyCa);
+    } else {
+        b.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
+    }
+    let connector = b.build().map_err(|e| e.to_string())?;
     Ok(postgres_native_tls::MakeTlsConnector::new(connector))
 }
 
-pub fn connect(c: &Connection) -> Result<(Client, CancelFn), String> {
-    let mut cfg = config(c);
+/// Certificates from a PEM file (one or many, like a cloud provider's bundle) or a
+/// DER file.
+fn read_certificates(path: &str) -> Result<Vec<native_tls::Certificate>, String> {
+    let full = crate::tunnel::expand_home(path);
+    let bytes = std::fs::read(&full).map_err(|e| format!("Couldn't read the root certificate {path}: {e}"))?;
+    let bad = |e: native_tls::Error| format!("{path} isn't a certificate file TableMux can read: {e}");
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.contains("-----BEGIN CERTIFICATE-----") {
+        return Ok(vec![native_tls::Certificate::from_der(&bytes).map_err(bad)?]);
+    }
+    let mut certs = Vec::new();
+    for block in pem_blocks(&text) {
+        certs.push(native_tls::Certificate::from_pem(block.as_bytes()).map_err(bad)?);
+    }
+    Ok(certs)
+}
+
+fn pem_blocks(text: &str) -> Vec<&str> {
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let Some(len) = rest[start..].find(END) else { break };
+        out.push(&rest[start..start + len + END.len()]);
+        rest = &rest[start + len + END.len()..];
+    }
+    out
+}
+
+pub fn connect(c: &Connection, tunnel_port: Option<u16>) -> Result<(Client, CancelFn), String> {
+    let mut cfg = config(c, tunnel_port);
     let client = match c.ssl_mode {
         SslMode::Disable => {
             cfg.ssl_mode(postgres::config::SslMode::Disable);
             cfg.connect(NoTls).map_err(fmt_err)?
         }
-        SslMode::Prefer | SslMode::Require => {
-            cfg.ssl_mode(if c.ssl_mode == SslMode::Require {
-                postgres::config::SslMode::Require
-            } else {
-                postgres::config::SslMode::Prefer
-            });
-            cfg.connect(tls()?).map_err(fmt_err)?
+        mode => {
+            cfg.ssl_mode(if mode == SslMode::Prefer { postgres::config::SslMode::Prefer } else { postgres::config::SslMode::Require });
+            cfg.connect(tls(c)?).map_err(|e| tls_hint(c, fmt_err(e)))?
         }
     };
     let token = client.cancel_token();
-    let ssl = c.ssl_mode;
+    let conn = c.clone();
     let cancel: CancelFn = Box::new(move || {
         let t = token.clone();
+        let conn = conn.clone();
         std::thread::spawn(move || {
-            let _ = match ssl {
+            let _ = match conn.ssl_mode {
                 SslMode::Disable => t.cancel_query(NoTls),
-                _ => match tls() {
+                _ => match tls(&conn) {
                     Ok(tls) => t.cancel_query(tls),
                     Err(_) => Ok(()),
                 },
@@ -216,23 +267,41 @@ pub fn connect(c: &Connection) -> Result<(Client, CancelFn), String> {
     Ok((client, cancel))
 }
 
+/// Adds what to do when a certificate check fails.
+fn tls_hint(c: &Connection, err: String) -> String {
+    let lower = err.to_lowercase();
+    if !c.ssl_mode.verifies() || !(lower.contains("certificate") || lower.contains("trust") || lower.contains("tls")) {
+        return err;
+    }
+    let fix = if lower.contains("host name mismatch") || lower.contains("hostname mismatch") {
+        format!(
+            "The server's certificate isn't for \"{}\". Connect with a host name the certificate lists, or choose Verify CA to skip the name check.",
+            c.host.trim()
+        )
+    } else if c.ssl_root_cert.trim().is_empty() {
+        "If the server uses its own CA (as AWS RDS, Azure and many others do), download its CA certificate and choose it under Root certificate.".to_string()
+    } else {
+        "Check that the root certificate is the CA that signed the server's certificate.".to_string()
+    };
+    format!("{err}\n{fix}")
+}
+
 /// Connects directly, or through an SSH tunnel that has to stay open as long as the
 /// client is used.
 pub fn open(c: &Connection) -> Result<(Client, CancelFn, Option<Tunnel>), String> {
     if !c.ssh.enabled {
-        let (client, cancel) = connect(c)?;
+        let (client, cancel) = connect(c, None)?;
         return Ok((client, cancel, None));
     }
     let tunnel = Tunnel::open(&c.ssh, &c.host, c.port)?;
-    let mut local = c.clone();
-    local.host = "127.0.0.1".into();
-    local.port = tunnel.port;
-    let (client, cancel) = connect(&local).map_err(|e| {
+    let (client, cancel) = connect(c, Some(tunnel.port)).map_err(|e| {
         // give ssh a moment to report why the forward failed
         std::thread::sleep(Duration::from_millis(100));
         let host = if c.host.trim().is_empty() { "127.0.0.1" } else { c.host.trim() };
         match tunnel.forward_error() {
             Some(why) => format!("The SSH server {} couldn't reach the database at {host}:{}: {why}.", c.ssh.host.trim(), c.port),
+            // the database answered, so the tunnel isn't the problem
+            None if e.contains("TLS handshake") || e.starts_with("FATAL") => e,
             None => format!("{e}\n(The SSH tunnel opened, so check the host and port as seen from {}.)", c.ssh.host.trim()),
         }
     })?;
@@ -329,12 +398,7 @@ impl Worker {
                 self.tunnel = None;
             }
             let reconnected = match &self.tunnel {
-                Some(t) => {
-                    let mut local = self.conn.clone();
-                    local.host = "127.0.0.1".into();
-                    local.port = t.port;
-                    connect(&local).map(|(c, cancel)| (c, cancel, None))
-                }
+                Some(t) => connect(&self.conn, Some(t.port)).map(|(c, cancel)| (c, cancel, None)),
                 None => open(&self.conn),
             };
             if let Ok((c, cancel, tunnel)) = reconnected {
@@ -600,9 +664,49 @@ fn worker(
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pem_bundles_split_into_certificates() {
+        let one = "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----";
+        let text = format!("# RDS bundle\n{one}\n\n{one}\ntrailing");
+        assert_eq!(pem_blocks(&text), vec![one, one]);
+        assert!(pem_blocks("no certificates").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod live_tests {
     //! Runs only when TABLEMUX_TEST_URL points at a scratch database.
     use super::*;
+
+    /// TABLEMUX_TEST_SSL_DIR: a folder with ca.pem, ca.der, other-ca.pem and bundle.pem,
+    /// for a server on 127.0.0.1:5499 whose certificate names only "localhost".
+    #[test]
+    fn live_certificate_checks() {
+        let Ok(dir) = std::env::var("TABLEMUX_TEST_SSL_DIR") else { return };
+        let check = |host: &str, mode: SslMode, root: &str| {
+            let root = if root.is_empty() { String::new() } else { format!("{dir}/{root}") };
+            let c = Connection { host: host.into(), port: 5499, user: std::env::var("USER").unwrap_or_default(), database: "postgres".into(), ssl_mode: mode, ssl_root_cert: root, ..Default::default() };
+            test(&c)
+        };
+        let r = check("localhost", SslMode::VerifyFull, "ca.pem");
+        assert!(r.is_ok(), "{r:?}");
+        assert!(check("localhost", SslMode::VerifyFull, "ca.der").is_ok());
+        assert!(check("localhost", SslMode::VerifyFull, "bundle.pem").is_ok());
+        assert!(check("127.0.0.1", SslMode::VerifyCa, "ca.pem").is_ok());
+        assert!(check("127.0.0.1", SslMode::Require, "").is_ok());
+        let wrong_name = check("127.0.0.1", SslMode::VerifyFull, "ca.pem").unwrap_err();
+        assert!(wrong_name.contains("isn't for \"127.0.0.1\""), "{wrong_name}");
+        let wrong_ca = check("localhost", SslMode::VerifyCa, "other-ca.pem").unwrap_err();
+        assert!(wrong_ca.contains("signed the server"), "{wrong_ca}");
+        let system = check("localhost", SslMode::VerifyFull, "").unwrap_err();
+        assert!(system.contains("Root certificate"), "{system}");
+        let missing = check("localhost", SslMode::VerifyFull, "nope.pem").unwrap_err();
+        assert!(missing.contains("Couldn't read the root certificate"), "{missing}");
+        eprintln!("wrong name: {wrong_name}\nwrong CA: {wrong_ca}\nsystem: {system}");
+    }
     use crate::sql::{build_where, Filter, FilterOp};
 
     fn wait(h: &DbHandle) -> Resp {
