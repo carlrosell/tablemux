@@ -40,9 +40,8 @@ Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
    [latest release](https://github.com/carlrosell/tablemux/releases/latest) and
    double-click it.
 2. Drag **TableMux** into your Applications folder and open it.
-3. The app isn't notarized, so the first launch is blocked. Open
-   **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
-   After that it opens normally.
+3. The app is signed and notarized by Apple. The first time, macOS asks you to
+   confirm opening an app downloaded from the internet. Click **Open**.
 
 ## Keyboard shortcuts
 
@@ -89,7 +88,22 @@ cd app
 ```
 
 The script reads the version from `app/Cargo.toml`, builds for
-`aarch64-apple-darwin`, generates the icon set and signs the bundle ad hoc.
+`aarch64-apple-darwin` and generates the icon set. It then signs the app with the
+first **Developer ID Application** certificate in your keychain, notarizes it with
+Apple and staples the ticket. That needs a notarytool keychain profile, created once:
+
+```sh
+xcrun notarytool store-credentials tablemux --apple-id <email> --team-id <TEAMID>
+```
+
+| Variable | Effect |
+|---|---|
+| `SIGN_IDENTITY` | Sign with a specific certificate instead of the first Developer ID |
+| `NOTARY_PROFILE` | Use a different notarytool profile (default `tablemux`) |
+| `NOTARIZE=0` | Sign but skip notarization |
+
+Without a Developer ID certificate the app is signed ad hoc, and other Macs show
+the **Open Anyway** prompt on first launch.
 
 ## Project layout
 

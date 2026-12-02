@@ -2,6 +2,14 @@
 # Builds TableMux.app for Apple Silicon Macs and zips it for sharing.
 # Usage: ./package-macos.sh        (run from this folder)
 # Output: dist/TableMux.app and dist/TableMux-<version>-macos-arm64.zip
+#
+# Signing: uses the first "Developer ID Application" certificate in your keychain
+# (override with SIGN_IDENTITY), then notarizes with Apple and staples the ticket so
+# other Macs open the app without warnings. Notarization needs a notarytool keychain
+# profile, created once with:
+#   xcrun notarytool store-credentials tablemux --apple-id <email> --team-id <TEAMID>
+# Override the profile name with NOTARY_PROFILE, or skip notarizing with NOTARIZE=0.
+# Without a Developer ID certificate the app is signed ad hoc and not notarized.
 set -eu
 
 cd "$(dirname "$0")"
@@ -51,10 +59,34 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature (no Apple developer account): enough for the app to run, but a
-# friend's Mac will still ask them to allow it once (see the release notes).
-codesign --force --deep --sign - "$APP"
+IDENTITY=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning \
+  | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -n 1)}
+NOTARY_PROFILE=${NOTARY_PROFILE:-tablemux}
 
-ditto -c -k --keepParent "$APP" "$ZIP"
+if [ -z "$IDENTITY" ]; then
+  # Ad-hoc signature: enough for the app to run, but other Macs will ask the user
+  # to allow it once in System Settings → Privacy & Security.
+  echo "No Developer ID certificate found; signing ad hoc."
+  codesign --force --sign - "$APP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+else
+  echo "Signing with: $IDENTITY"
+  # Hardened runtime and a secure timestamp are required for notarization.
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+  codesign --verify --strict --verbose=2 "$APP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+
+  if [ "${NOTARIZE:-1}" = "1" ]; then
+    echo "Notarizing with profile '$NOTARY_PROFILE' (usually 1–5 minutes)..."
+    xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    # Re-zip so the download carries the stapled ticket and works offline.
+    rm -f "$ZIP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    spctl --assess --type execute --verbose=2 "$APP"
+  else
+    echo "NOTARIZE=0: signed but not notarized."
+  fi
+fi
 echo "Done: $APP"
 echo "      $ZIP"
