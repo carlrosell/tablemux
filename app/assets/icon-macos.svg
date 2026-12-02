@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">TableMux app icon (macOS grid: 824 px body on a 1024 px canvas)</title>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#20282B"/>
+  <g fill="#E6E8E8" transform="translate(264.8 301.06) scale(0.824)">
+    <path d="M0 226V80C0 36 39 0 83 0C100 0 117 5 132 15L300 137L468 15C483 5 500 0 517 0C561 0 600 36 600 80V226H421V165H391V226H211V165H181V226Z"/>
+    <path d="M0 256H181V356H0ZM211 256H391V356H211ZM421 256H600V356H421Z"/>
+    <path d="M0 386H181V447C181 483 152 512 116 512H65C29 512 0 483 0 447ZM211 386H391V447C391 483 362 512 326 512H276C240 512 211 483 211 447ZM421 386H600V447C600 483 571 512 535 512H486C450 512 421 483 421 447Z"/>
+  </g>
+</svg>

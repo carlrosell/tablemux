@@ -216,8 +216,20 @@ pub fn new_id() -> String {
     format!("{:X}", n)
 }
 
+/// Settings folder. The app was called Tablecraft before; its folder is moved over once
+/// so saved connections and preferences survive the rename.
+fn config_dir() -> Option<PathBuf> {
+    let base = dirs::config_dir()?;
+    let dir = base.join("TableMux");
+    let old = base.join("Tablecraft");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    Some(dir)
+}
+
 fn prefs_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("Tablecraft").join("prefs.json"))
+    config_dir().map(|d| d.join("prefs.json"))
 }
 
 /// Dark appearance unless the person switched to light.
@@ -245,7 +257,7 @@ pub struct Store {
 
 impl Store {
     pub fn load() -> Store {
-        let path = dirs::config_dir().map(|d| d.join("Tablecraft").join("connections.json"));
+        let path = config_dir().map(|d| d.join("connections.json"));
         let connections = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())

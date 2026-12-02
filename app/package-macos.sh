@@ -1,11 +1,11 @@
 #!/bin/sh
-# Builds Tablecraft.app for Apple Silicon Macs and zips it for sharing.
+# Builds TableMux.app for Apple Silicon Macs and zips it for sharing.
 # Usage: ./package-macos.sh        (run from this folder)
-# Output: dist/Tablecraft.app and dist/Tablecraft-<version>-macos-arm64.zip
+# Output: dist/TableMux.app and dist/TableMux-<version>-macos-arm64.zip
 set -eu
 
 cd "$(dirname "$0")"
-NAME=Tablecraft
+NAME=TableMux
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 TARGET=aarch64-apple-darwin
 DIST=dist
@@ -17,20 +17,19 @@ cargo build --release --target "$TARGET"
 
 rm -rf "$APP" "$ZIP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "target/$TARGET/release/tablecraft" "$APP/Contents/MacOS/$NAME"
+cp "target/$TARGET/release/tablemux" "$APP/Contents/MacOS/$NAME"
 
-# Icon: render it, then build every size macOS expects.
+# Icon: build every size macOS expects from the 1024 px render (see src/icon.rs).
 ICONSET="$DIST/$NAME.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
-"$APP/Contents/MacOS/$NAME" --export-icon "$DIST/icon-1024.png"
 for s in 16 32 128 256 512; do
-  sips -z $s $s "$DIST/icon-1024.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+  sips -z $s $s assets/icon-1024.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
   d=$((s * 2))
-  sips -z $d $d "$DIST/icon-1024.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+  sips -z $d $d assets/icon-1024.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/$NAME.icns"
-rm -rf "$ICONSET" "$DIST/icon-1024.png"
+rm -rf "$ICONSET"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,7 +38,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>$NAME</string>
   <key>CFBundleDisplayName</key><string>$NAME</string>
-  <key>CFBundleIdentifier</key><string>app.tablecraft</string>
+  <key>CFBundleIdentifier</key><string>app.tablemux</string>
   <key>CFBundleExecutable</key><string>$NAME</string>
   <key>CFBundleIconFile</key><string>$NAME</string>
   <key>CFBundlePackageType</key><string>APPL</string>

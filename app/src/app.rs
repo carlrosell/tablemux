@@ -203,31 +203,31 @@ enum Act {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> App {
-        let dark = match std::env::var("TABLECRAFT_THEME").as_deref() {
+        let dark = match std::env::var("TABLEMUX_THEME").as_deref() {
             Ok("light") => false,
             Ok("dark") => true,
             _ => crate::model::load_dark_pref(),
         };
         let theme = if dark { Theme::dark() } else { Theme::light() };
         theme::install(&cc.egui_ctx, &theme);
-        // Testing aid: TABLECRAFT_TEST_URL connects straight away (used to check the workspace).
+        // Testing aid: TABLEMUX_TEST_URL connects straight away (used to check the workspace).
         let mut ws = None;
         let mut test_open = None;
-        if let Ok(url) = std::env::var("TABLECRAFT_TEST_URL") {
+        if let Ok(url) = std::env::var("TABLEMUX_TEST_URL") {
             if let Ok(mut c) = Connection::from_url(&url) {
                 c.tag = Tag::Local;
                 c.color = [0xDA, 0xEB, 0xC2];
                 c.name = "Shop (local)".into();
                 ws = Some(Workspace::new(c, &cc.egui_ctx));
                 test_open = Some((
-                    std::env::var("TABLECRAFT_TEST_OPEN").unwrap_or_default(),
-                    std::env::var("TABLECRAFT_TEST_SQL").unwrap_or_default(),
-                    std::env::var("TABLECRAFT_TEST_VIEW").unwrap_or_default(),
+                    std::env::var("TABLEMUX_TEST_OPEN").unwrap_or_default(),
+                    std::env::var("TABLEMUX_TEST_SQL").unwrap_or_default(),
+                    std::env::var("TABLEMUX_TEST_VIEW").unwrap_or_default(),
                 ));
             }
         }
         let mut welcome = Welcome::default();
-        if std::env::var("TABLECRAFT_TEST_FORM").is_ok() {
+        if std::env::var("TABLEMUX_TEST_FORM").is_ok() {
             open_new_form(&mut welcome);
         }
         App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0 }
@@ -347,62 +347,6 @@ fn take_connect_request(_w: &mut Welcome) -> Option<Connection> {
     CONNECT_REQUEST.with(|r| r.borrow_mut().take())
 }
 
-fn draw_logo(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    paint_logo(ui.painter(), rect);
-}
-
-fn paint_logo(p: &egui::Painter, rect: egui::Rect) {
-    let size = rect.width();
-    let rad = (size * 0.26) as u8;
-    // gradient body (indigo to violet), clipped to a rounded square by drawing the
-    // gradient and then the rounded frame's corners in the background colour is not
-    // possible without knowing the background, so build it from a rounded mesh instead
-    // flat blue, with only a hint of depth
-    let top = Color32::from_rgb(0x34, 0x83, 0xF7);
-    let bottom = Color32::from_rgb(0x24, 0x6F, 0xE6);
-    let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(rad), top);
-    let mut mesh = egui::epaint::Mesh::default();
-    egui::epaint::Tessellator::new(1.0, Default::default(), [1, 1], vec![]).tessellate_rect(&shape, &mut mesh);
-    for v in &mut mesh.vertices {
-        let t = ((v.pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-        let a = v.color.a() as f32 / 255.0; // keep the anti-aliased edge
-        v.color = lerp_color(top, bottom, t).gamma_multiply(a);
-    }
-    p.add(mesh);
-    p.rect_stroke(rect, CornerRadius::same(rad), Stroke::new(1.0_f32, alpha(Color32::WHITE, 22)), egui::StrokeKind::Inside);
-    // database glyph: three stacked discs
-    let c = rect.center();
-    let w = size * 0.27;
-    let st = Stroke::new(size * 0.045, Color32::WHITE);
-    let ell = |y: f32, full: bool| {
-        let n = 24;
-        let pts: Vec<egui::Pos2> = (0..=n)
-            .map(|i| {
-                let t = if full { i as f32 / n as f32 * std::f32::consts::TAU } else { i as f32 / n as f32 * std::f32::consts::PI };
-                egui::pos2(c.x + w * t.cos(), y + size * 0.085 * t.sin())
-            })
-            .collect();
-        if full {
-            p.add(egui::Shape::closed_line(pts, st));
-        } else {
-            p.add(egui::Shape::line(pts, st));
-        }
-    };
-    let y0 = c.y - size * 0.19;
-    let y2 = c.y + size * 0.19;
-    ell(y0, true);
-    ell(c.y, false);
-    ell(y2, false);
-    p.line_segment([egui::pos2(c.x - w, y0), egui::pos2(c.x - w, y2)], st);
-    p.line_segment([egui::pos2(c.x + w, y0), egui::pos2(c.x + w, y2)], st);
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
-}
-
 fn badge(ui: &egui::Ui, rect: egui::Rect, color: [u8; 3], theme: &Theme) {
     let p = ui.painter();
     let bg = rgb(color);
@@ -444,10 +388,9 @@ fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut W
         .show(ctx, |ui| {
             // header: app mark and title on the left, actions on the right
             ui.horizontal(|ui| {
-                draw_logo(ui, 36.0);
-                ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Connections").size(22.0).strong().color(theme.text));
+                    crate::icon::wordmark(ui, 30.0, theme.text);
+                    ui.add_space(8.0);
                     let n = store.connections.len();
                     ui.label(
                         RichText::new(if n == 1 { "1 saved PostgreSQL server".to_string() } else { format!("{n} saved PostgreSQL servers") })
@@ -2729,8 +2672,7 @@ impl TableTab {
 fn draw_empty_workspace(ui: &mut egui::Ui, theme: &Theme, acts: &mut Vec<Act>) {
     ui.add_space(ui.available_height() * 0.22);
     ui.vertical_centered(|ui| {
-        let (r, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), Sense::hover());
-        paint_logo(ui.painter(), r);
+        crate::icon::mark(ui, 52.0, theme.faint);
         ui.add_space(18.0);
         ui.label(RichText::new("Pick a table to start").size(19.0).strong().color(theme.text));
         ui.add_space(6.0);

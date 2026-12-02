@@ -3071,7 +3071,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tablecraft"
+name = "tablemux"
 version = "0.1.0"
 dependencies = [
  "dirs",

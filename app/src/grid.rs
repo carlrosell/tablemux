@@ -114,8 +114,8 @@ impl<'a> Grid<'a> {
                 if let Some(r) = state.scroll_to.take() {
                     tb = tb.scroll_to_row(r, None);
                 }
-                // Testing aid: TABLECRAFT_TEST_SCROLL=<points> starts the rows scrolled that far.
-                if let Some(off) = std::env::var("TABLECRAFT_TEST_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                // Testing aid: TABLEMUX_TEST_SCROLL=<points> starts the rows scrolled that far.
+                if let Some(off) = std::env::var("TABLEMUX_TEST_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
                     tb = tb.vertical_scroll_offset(off);
                 }
                 if self.row_numbers {
@@ -390,8 +390,8 @@ impl<'a> Grid<'a> {
         if let Some((i, w)) = resize {
             widths.insert(self.columns[i].name.clone(), w);
         }
-        // Testing aid: TABLECRAFT_TEST_AUTOFIT fits every column, as if each divider was double-clicked.
-        if std::env::var_os("TABLECRAFT_TEST_AUTOFIT").is_some() {
+        // Testing aid: TABLEMUX_TEST_AUTOFIT fits every column, as if each divider was double-clicked.
+        if std::env::var_os("TABLEMUX_TEST_AUTOFIT").is_some() {
             for i in 0..self.columns.len() {
                 let w = self.fit_width(ui, theme, i, cell);
                 widths.insert(self.columns[i].name.clone(), w);

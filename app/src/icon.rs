@@ -1,92 +1,59 @@
-//! Draws the app icon (blue rounded square with a database glyph) as a PNG, so the
-//! packaged app has an icon without any image files in the source.
+//! The app icon and the in-app logo.
+//!
+//! `assets/icon-1024.png` is rendered from `assets/icon-macos.svg`
+//! (`rsvg-convert -w 1024 -h 1024 assets/icon-macos.svg -o assets/icon-1024.png`).
+//! `assets/mark-mask.png` (from `tablemux-icon-transparent.svg`) and
+//! `assets/wordmark-mask.png` (from `tablemux-wordmark-dark.png`) are white shapes on
+//! transparency, so they can be tinted to suit the light or dark theme.
 
-use std::path::Path;
+use eframe::egui::{self, Color32, Rect, Sense, TextureHandle, Vec2};
 
-fn smooth(d: f32) -> f32 {
-    (0.5 - d).clamp(0.0, 1.0)
+pub const PNG: &[u8] = include_bytes!("../assets/icon-1024.png");
+const MARK_MASK: &[u8] = include_bytes!("../assets/mark-mask.png");
+const WORDMARK_MASK: &[u8] = include_bytes!("../assets/wordmark-mask.png");
+
+/// Decodes an 8-bit RGBA PNG.
+fn decode(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut reader = png::Decoder::new(bytes).read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    rgba.truncate(info.buffer_size());
+    (info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight).then_some((rgba, info.width, info.height))
 }
 
-/// Signed distance to a rounded rectangle centred at `c` with half size `h`.
-fn rounded_rect(px: f32, py: f32, c: (f32, f32), h: f32, r: f32) -> f32 {
-    let qx = (px - c.0).abs() - (h - r);
-    let qy = (py - c.1).abs() - (h - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+/// The icon decoded for the window and Dock.
+pub fn data() -> Option<egui::IconData> {
+    decode(PNG).map(|(rgba, width, height)| egui::IconData { rgba, width, height })
 }
 
-/// Approximate distance to the outline of an axis-aligned ellipse.
-fn ellipse_outline(px: f32, py: f32, cx: f32, cy: f32, a: f32, b: f32) -> f32 {
-    let nx = (px - cx) / a;
-    let ny = (py - cy) / b;
-    let k = (nx * nx + ny * ny).sqrt();
-    if k == 0.0 {
-        return a.min(b);
+/// A mask's texture, uploaded once per context.
+fn texture(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> Option<TextureHandle> {
+    let id = egui::Id::new(("logo", name));
+    if let Some(t) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return Some(t);
     }
-    // gradient-corrected distance (good for moderately flat ellipses)
-    let gx = nx / a;
-    let gy = ny / b;
-    // f = k² - 1 has gradient 2·(gx, gy); distance ≈ |f| / |∇f|
-    let g = (gx * gx + gy * gy).sqrt();
-    ((k * k - 1.0) / (2.0 * g)).abs()
+    let (rgba, w, h) = decode(bytes)?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    let t = ctx.load_texture(name, image, options);
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    Some(t)
 }
 
-fn segment(px: f32, py: f32, x: f32, y0: f32, y1: f32) -> f32 {
-    let y = py.clamp(y0, y1);
-    ((px - x).powi(2) + (py - y).powi(2)).sqrt()
+fn paint(ui: &mut egui::Ui, name: &'static str, bytes: &[u8], height: f32, tint: Color32) {
+    let Some(t) = texture(ui.ctx(), name, bytes) else { return };
+    let [w, h] = t.size();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(height * w as f32 / h as f32, height), Sense::hover());
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(t.id(), rect, uv, tint);
 }
 
-pub fn write_png(path: &Path, size: u32) -> Result<(), String> {
-    let s = size as f32;
-    let c = (s / 2.0, s / 2.0);
-    // macOS icon grid: the body is about 80% of the canvas
-    let half = s * 0.40;
-    let radius = s * 0.18;
-    let top = [0x34u8, 0x83, 0xF7];
-    let bottom = [0x1F, 0x63, 0xD9];
-    // database glyph
-    let a = s * 0.20; // ellipse half width
-    let b = s * 0.065; // ellipse half height
-    let stroke = s * 0.028;
-    let y0 = c.1 - s * 0.14;
-    let y2 = c.1 + s * 0.14;
-    let mut px = vec![0u8; (size * size * 4) as usize];
-    for yi in 0..size {
-        for xi in 0..size {
-            let (x, y) = (xi as f32 + 0.5, yi as f32 + 0.5);
-            let body = smooth(rounded_rect(x, y, c, half, radius));
-            if body <= 0.0 {
-                continue;
-            }
-            let t = ((y - (c.1 - half)) / (2.0 * half)).clamp(0.0, 1.0);
-            let mut rgb = [0f32; 3];
-            for i in 0..3 {
-                rgb[i] = top[i] as f32 + (bottom[i] as f32 - top[i] as f32) * t;
-            }
-            // glyph distance: top ellipse, lower halves of middle and bottom, sides
-            let mut d = ellipse_outline(x, y, c.0, y0, a, b);
-            for cy in [c.1, y2] {
-                if y >= cy {
-                    d = d.min(ellipse_outline(x, y, c.0, cy, a, b));
-                }
-            }
-            d = d.min(segment(x, y, c.0 - a, y0, y2)).min(segment(x, y, c.0 + a, y0, y2));
-            let glyph = smooth(d - stroke);
-            for v in &mut rgb {
-                *v = *v + (255.0 - *v) * glyph;
-            }
-            let o = ((yi * size + xi) * 4) as usize;
-            px[o] = rgb[0].round() as u8;
-            px[o + 1] = rgb[1].round() as u8;
-            px[o + 2] = rgb[2].round() as u8;
-            px[o + 3] = (body * 255.0).round() as u8;
-        }
-    }
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), size, size);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut w = enc.write_header().map_err(|e| e.to_string())?;
-    w.write_image_data(&px).map_err(|e| e.to_string())
+/// The logo symbol on its own.
+pub fn mark(ui: &mut egui::Ui, height: f32, tint: Color32) {
+    paint(ui, "mark", MARK_MASK, height, tint);
+}
+
+/// The logo symbol with the TableMux name beside it.
+pub fn wordmark(ui: &mut egui::Ui, height: f32, tint: Color32) {
+    paint(ui, "wordmark", WORDMARK_MASK, height, tint);
 }

@@ -165,7 +165,7 @@ fn config(c: &Connection) -> Config {
         .port(c.port)
         .user(if c.user.is_empty() { "postgres" } else { &c.user })
         .dbname(&c.database_or_default())
-        .application_name("Tablecraft")
+        .application_name("TableMux")
         .connect_timeout(Duration::from_secs(10));
     if !c.password.is_empty() {
         cfg.password(&c.password);
@@ -457,7 +457,7 @@ impl Worker {
         if (result.rows.len() as u64) < d.limit as u64 {
             total = Some(d.offset as i64 + result.rows.len() as i64);
         } else if d.count {
-            // Large tables without a filter use the planner's estimate, like the original.
+            // Large tables without a filter use the planner's estimate.
             if d.where_sql.is_empty() {
                 let est = self
                     .one(&format!(
@@ -556,7 +556,7 @@ fn worker(
 
 #[cfg(test)]
 mod live_tests {
-    //! Runs only when TABLECRAFT_TEST_URL points at a scratch database.
+    //! Runs only when TABLEMUX_TEST_URL points at a scratch database.
     use super::*;
     use crate::sql::{build_where, Filter, FilterOp};
 
@@ -571,7 +571,7 @@ mod live_tests {
 
     #[test]
     fn live_roundtrip() {
-        let Ok(url) = std::env::var("TABLECRAFT_TEST_URL") else { return };
+        let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
         let conn = Connection::from_url(&url).unwrap();
         let mut h = DbHandle::open(conn, egui::Context::default());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
