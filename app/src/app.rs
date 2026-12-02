@@ -2851,144 +2851,193 @@ fn vsep(ui: &mut egui::Ui, theme: &Theme) {
     ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0_f32, theme.grid_line));
 }
 
+/// Left group of a table tab's bottom bar: view switch and row buttons.
+fn table_bar_left(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, acts: &mut Vec<Act>) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let mut v = t.view;
+    let opts: Vec<(TableView, &str)> = if t.kind == ItemKind::Sequence {
+        vec![(TableView::Data, "Data")]
+    } else {
+        vec![(TableView::Data, "Data"), (TableView::Structure, "Structure")]
+    };
+    if segmented(ui, theme, &mut v, &opts) {
+        t.view = v;
+        if v == TableView::Structure && t.structure.is_none() && !t.structure_loading {
+            acts.push(Act::LoadStructure(id));
+        }
+    }
+    if t.view == TableView::Data {
+        vsep(ui, theme);
+        let editable = t.kind.editable();
+        ui.add_enabled_ui(editable, |ui| {
+            if button(ui, theme, Kind::Ghost, Some(Icon::Plus), "Row", None).on_hover_text("Add a new row").clicked() {
+                t.add_row();
+            }
+        });
+        let selected = t.grid.selected_rows(t.row_count());
+        ui.add_enabled_ui(editable && !selected.is_empty(), |ui| {
+            let tip = if selected.len() > 1 {
+                format!("Delete the {} selected rows  ⌫", selected.len())
+            } else {
+                "Delete the selected row  ⌫".to_string()
+            };
+            if button(ui, theme, Kind::Ghost, Some(Icon::Minus), "Row", None).on_hover_text(tip).clicked() {
+                t.toggle_delete_rows(&selected);
+            }
+        });
+    }
+}
+
+/// Right group of a table tab's bottom bar, laid out right to left: paging, filter,
+/// export, reload and timing.
+fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, acts: &mut Vec<Act>) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    if t.view == TableView::Data {
+        let next_ok = t.result.rows.len() as u64 >= t.limit as u64;
+        ui.add_enabled_ui(next_ok, |ui| {
+            if icon_button_sized(ui, theme, Icon::ChevronRight, "Next page", 28.0, false).clicked() {
+                t.offset += t.limit as u64;
+                acts.push(Act::LoadData(id));
+            }
+        });
+        let first = if t.result.rows.is_empty() { 0 } else { t.offset + 1 };
+        let last = t.offset + t.result.rows.len() as u64;
+        let total = match t.total {
+            Some(n) if t.estimated => format!(" of ~{}", group(n)),
+            Some(n) => format!(" of {}", group(n)),
+            None => String::new(),
+        };
+        let text = format!("{}–{}{}", group(first as i64), group(last as i64), total);
+        let g = ui.painter().layout_no_wrap(text, egui::FontId::monospace(11.5), theme.muted);
+        let (pr, presp) = ui.allocate_exact_size(egui::vec2(g.size().x + 16.0, 28.0), Sense::click());
+        if presp.hovered() {
+            ui.painter().rect_filled(pr, CornerRadius::same(6), theme.hover);
+        }
+        ui.painter().galley(egui::pos2(pr.left() + 8.0, pr.center().y - g.size().y / 2.0), g, theme.muted);
+        let presp = presp.on_hover_text("Change the page size or offset");
+        if presp.clicked() {
+            t.paging_open = !t.paging_open;
+            t.paging_text = (t.limit.to_string(), t.offset.to_string());
+        }
+        ui.add_enabled_ui(t.offset > 0, |ui| {
+            if icon_button_sized(ui, theme, Icon::ChevronLeft, "Previous page", 28.0, false).clicked() {
+                t.offset = t.offset.saturating_sub(t.limit as u64);
+                acts.push(Act::LoadData(id));
+            }
+        });
+        vsep(ui, theme);
+        let active_filters = t.filters.iter().filter(|f| f.enabled).count();
+        let applied = !t.applied_where.is_empty();
+        let fresp = icon_button_sized(ui, theme, Icon::Filter, "Filter rows  ⌘F", 28.0, t.show_filters || applied);
+        if applied && active_filters > 0 {
+            ui.painter().circle_filled(fresp.rect.right_top() + egui::vec2(-6.0, 6.0), 3.5, theme.accent);
+        }
+        if fresp.clicked() {
+            t.show_filters = !t.show_filters;
+            if t.show_filters && t.filters.is_empty() {
+                t.filters.push(Filter::default());
+            }
+        }
+        if icon_button_sized(ui, theme, Icon::Export, "Export this page as CSV to Downloads", 28.0, false).clicked() {
+            acts.push(Act::ExportCsv(id));
+        }
+        if icon_button_sized(ui, theme, Icon::Refresh, "Reload  ⌘R", 28.0, false).clicked() {
+            acts.push(Act::LoadData(id));
+        }
+        if t.loading {
+            ui.add(egui::Spinner::new().size(14.0).color(theme.accent));
+        } else if t.elapsed_ms > 0 {
+            ui.label(RichText::new(format!("{} ms", t.elapsed_ms)).monospace().size(11.0).color(theme.faint));
+        }
+        if t.paging_open {
+            egui::Window::new("Paging")
+                .id(egui::Id::new(("paging", id)))
+                .title_bar(false)
+                .resizable(false)
+                .frame(Frame::popup(ui.style()).inner_margin(Margin::same(14)))
+                .fixed_pos(pr.left_top() - egui::vec2(60.0, 140.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label(section_label("Paging", theme));
+                    ui.add_space(6.0);
+                    egui::Grid::new(("pg", id)).spacing([10.0, 8.0]).show(ui, |ui| {
+                        ui.label(RichText::new("Limit").color(theme.muted));
+                        ui.add(field(&mut t.paging_text.0, "1000", 100.0));
+                        ui.end_row();
+                        ui.label(RichText::new("Offset").color(theme.muted));
+                        ui.add(field(&mut t.paging_text.1, "0", 100.0));
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, theme, Kind::Primary, None, "Apply", None).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                            t.limit = t.paging_text.0.trim().parse().unwrap_or(t.limit).max(1);
+                            t.offset = t.paging_text.1.trim().parse().unwrap_or(t.offset);
+                            t.paging_open = false;
+                            acts.push(Act::LoadData(id));
+                        }
+                        if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
+                            t.paging_open = false;
+                        }
+                    });
+                });
+        }
+    } else if icon_button_sized(ui, theme, Icon::Refresh, "Reload structure", 28.0, false).clicked() {
+        acts.push(Act::LoadStructure(id));
+    }
+}
+
 fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _items: &[Item], acts: &mut Vec<Act>) {
-    // bottom bar
+    // Bottom bar. When the two groups don't fit on one line (measured on the previous
+    // frame), the paging group moves to a second line instead of overlapping.
+    let widths_id = egui::Id::new(("bottom-widths", id));
+    let (lw, rw, was_two): (f32, f32, bool) = ui.data(|d| d.get_temp(widths_id)).unwrap_or((0.0, 0.0, false));
+    let inner = ui.available_width() - 20.0;
+    // a little slack before going back to one line, so a changing timing label can't flip it
+    let two_rows = lw + rw + if was_two { 56.0 } else { 16.0 } > inner;
     egui::TopBottomPanel::bottom(egui::Id::new(("bottom", id)))
-        .exact_height(42.0)
+        .exact_height(if two_rows { 76.0 } else { 42.0 })
         .show_separator_line(false)
         .frame(bar_frame(theme))
         .show_inside(ui, |ui| {
             bar_line_top(ui, theme);
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let mut v = t.view;
-                let opts: Vec<(TableView, &str)> = if t.kind == ItemKind::Sequence {
-                    vec![(TableView::Data, "Data")]
-                } else {
-                    vec![(TableView::Data, "Data"), (TableView::Structure, "Structure")]
-                };
-                if segmented(ui, theme, &mut v, &opts) {
-                    t.view = v;
-                    if v == TableView::Structure && t.structure.is_none() && !t.structure_loading {
-                        acts.push(Act::LoadStructure(id));
-                    }
-                }
-                if t.view == TableView::Data {
-                    vsep(ui, theme);
-                    let editable = t.kind.editable();
-                    ui.add_enabled_ui(editable, |ui| {
-                        if button(ui, theme, Kind::Ghost, Some(Icon::Plus), "Row", None).on_hover_text("Add a new row").clicked() {
-                            t.add_row();
-                        }
-                    });
-                    let selected = t.grid.selected_rows(t.row_count());
-                    ui.add_enabled_ui(editable && !selected.is_empty(), |ui| {
-                        let tip = if selected.len() > 1 {
-                            format!("Delete the {} selected rows  ⌫", selected.len())
-                        } else {
-                            "Delete the selected row  ⌫".to_string()
-                        };
-                        if button(ui, theme, Kind::Ghost, Some(Icon::Minus), "Row", None).on_hover_text(tip).clicked() {
-                            t.toggle_delete_rows(&selected);
-                        }
-                    });
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if t.view == TableView::Data {
-                        let next_ok = t.result.rows.len() as u64 >= t.limit as u64;
-                        ui.add_enabled_ui(next_ok, |ui| {
-                            if icon_button_sized(ui, theme, Icon::ChevronRight, "Next page", 28.0, false).clicked() {
-                                t.offset += t.limit as u64;
-                                acts.push(Act::LoadData(id));
-                            }
-                        });
-                        let first = if t.result.rows.is_empty() { 0 } else { t.offset + 1 };
-                        let last = t.offset + t.result.rows.len() as u64;
-                        let total = match t.total {
-                            Some(n) if t.estimated => format!(" of ~{}", group(n)),
-                            Some(n) => format!(" of {}", group(n)),
-                            None => String::new(),
-                        };
-                        let text = format!("{}–{}{}", group(first as i64), group(last as i64), total);
-                        let g = ui.painter().layout_no_wrap(text, egui::FontId::monospace(11.5), theme.muted);
-                        let (pr, presp) = ui.allocate_exact_size(egui::vec2(g.size().x + 16.0, 28.0), Sense::click());
-                        if presp.hovered() {
-                            ui.painter().rect_filled(pr, CornerRadius::same(6), theme.hover);
-                        }
-                        ui.painter().galley(egui::pos2(pr.left() + 8.0, pr.center().y - g.size().y / 2.0), g, theme.muted);
-                        let presp = presp.on_hover_text("Change the page size or offset");
-                        if presp.clicked() {
-                            t.paging_open = !t.paging_open;
-                            t.paging_text = (t.limit.to_string(), t.offset.to_string());
-                        }
-                        ui.add_enabled_ui(t.offset > 0, |ui| {
-                            if icon_button_sized(ui, theme, Icon::ChevronLeft, "Previous page", 28.0, false).clicked() {
-                                t.offset = t.offset.saturating_sub(t.limit as u64);
-                                acts.push(Act::LoadData(id));
-                            }
-                        });
-                        vsep(ui, theme);
-                        let active_filters = t.filters.iter().filter(|f| f.enabled).count();
-                        let applied = !t.applied_where.is_empty();
-                        let fresp = icon_button_sized(ui, theme, Icon::Filter, "Filter rows  ⌘F", 28.0, t.show_filters || applied);
-                        if applied && active_filters > 0 {
-                            ui.painter().circle_filled(fresp.rect.right_top() + egui::vec2(-6.0, 6.0), 3.5, theme.accent);
-                        }
-                        if fresp.clicked() {
-                            t.show_filters = !t.show_filters;
-                            if t.show_filters && t.filters.is_empty() {
-                                t.filters.push(Filter::default());
-                            }
-                        }
-                        if icon_button_sized(ui, theme, Icon::Export, "Export this page as CSV to Downloads", 28.0, false).clicked() {
-                            acts.push(Act::ExportCsv(id));
-                        }
-                        if icon_button_sized(ui, theme, Icon::Refresh, "Reload  ⌘R", 28.0, false).clicked() {
-                            acts.push(Act::LoadData(id));
-                        }
-                        if t.loading {
-                            ui.add(egui::Spinner::new().size(14.0).color(theme.accent));
-                        } else if t.elapsed_ms > 0 {
-                            ui.label(RichText::new(format!("{} ms", t.elapsed_ms)).monospace().size(11.0).color(theme.faint));
-                        }
-                        if t.paging_open {
-                            egui::Window::new("Paging")
-                                .id(egui::Id::new(("paging", id)))
-                                .title_bar(false)
-                                .resizable(false)
-                                .frame(Frame::popup(ui.style()).inner_margin(Margin::same(14)))
-                                .fixed_pos(pr.left_top() - egui::vec2(60.0, 140.0))
-                                .show(ui.ctx(), |ui| {
-                                    ui.label(section_label("Paging", theme));
-                                    ui.add_space(6.0);
-                                    egui::Grid::new(("pg", id)).spacing([10.0, 8.0]).show(ui, |ui| {
-                                        ui.label(RichText::new("Limit").color(theme.muted));
-                                        ui.add(field(&mut t.paging_text.0, "1000", 100.0));
-                                        ui.end_row();
-                                        ui.label(RichText::new("Offset").color(theme.muted));
-                                        ui.add(field(&mut t.paging_text.1, "0", 100.0));
-                                        ui.end_row();
-                                    });
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        if button(ui, theme, Kind::Primary, None, "Apply", None).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                                            t.limit = t.paging_text.0.trim().parse().unwrap_or(t.limit).max(1);
-                                            t.offset = t.paging_text.1.trim().parse().unwrap_or(t.offset);
-                                            t.paging_open = false;
-                                            acts.push(Act::LoadData(id));
-                                        }
-                                        if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
-                                            t.paging_open = false;
-                                        }
-                                    });
-                                });
-                        }
-                    } else if icon_button_sized(ui, theme, Icon::Refresh, "Reload structure", 28.0, false).clicked() {
-                        acts.push(Act::LoadStructure(id));
-                    }
-                });
-            });
+            let (l, r) = if two_rows {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let w = ui.available_width();
+                let l = ui
+                    .allocate_ui_with_layout(egui::vec2(w, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        table_bar_left(ui, theme, t, id, acts);
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                let r = ui
+                    .allocate_ui_with_layout(egui::vec2(w, 30.0), Layout::right_to_left(Align::Center), |ui| {
+                        table_bar_right(ui, theme, t, id, acts);
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                (l, r)
+            } else {
+                ui.horizontal_centered(|ui| {
+                    let l = ui
+                        .scope(|ui| {
+                            table_bar_left(ui, theme, t, id, acts);
+                            ui.min_rect().width()
+                        })
+                        .inner;
+                    let r = ui
+                        .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            table_bar_right(ui, theme, t, id, acts);
+                            ui.min_rect().width()
+                        })
+                        .inner;
+                    (l, r)
+                })
+                .inner
+            };
+            if (l - lw).abs() > 0.5 || (r - rw).abs() > 0.5 || two_rows != was_two {
+                ui.data_mut(|d| d.insert_temp(widths_id, (l, r, two_rows)));
+                ui.ctx().request_repaint();
+            }
         });
 
     // Pending changes get their own bar above the bottom bar, so a long list of bulk
