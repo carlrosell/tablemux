@@ -17,6 +17,8 @@
     {"name": "select all rows", "group": "controls", "value": "cmd+A"},
     {"name": "column type change", "group": "structure", "value": "ALTER COLUMN … TYPE t USING col::t"},
     {"name": "structure changes run in", "group": "structure", "value": "one transaction"},
+    {"name": "index methods", "group": "structure", "value": "btree, hash, gin, gist, brin"},
+    {"name": "default index name", "group": "structure", "value": "<table>_<columns>_idx (_key when unique)"},
     {"name": "bulk edit applies to", "group": "editing", "value": "every selected row not marked for deletion"},
     {"name": "data font size", "group": "look", "value": 11, "unit": "pt"},
     {"name": "SQL font size", "group": "look", "value": 11, "unit": "pt"},

@@ -486,6 +486,67 @@ pub fn drop_column_statement(table: &str, column: &str) -> String {
     format!("ALTER TABLE {table} DROP COLUMN {}", ident(column))
 }
 
+/// A new index as the structure editor builds it. An empty name uses `suggested_name`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexDef {
+    pub name: String,
+    /// In index order.
+    pub columns: Vec<String>,
+    pub unique: bool,
+    /// btree (the default), hash, gin, gist or brin.
+    pub method: String,
+    /// A partial index's predicate, as SQL.
+    pub where_sql: String,
+    pub concurrently: bool,
+}
+
+pub const INDEX_METHODS: &[&str] = &["btree", "hash", "gin", "gist", "brin"];
+
+impl IndexDef {
+    /// `<table>_<col>_<col>_idx`, like PostgreSQL's own names.
+    pub fn suggested_name(&self, table: &str) -> String {
+        let mut parts = vec![table.to_string()];
+        parts.extend(self.columns.iter().cloned());
+        parts.push(if self.unique { "key" } else { "idx" }.into());
+        parts.join("_")
+    }
+}
+
+/// `CREATE INDEX` for `def` on `schema.table`. With CONCURRENTLY it must run on its own,
+/// outside a transaction.
+pub fn create_index_statement(schema: &str, table: &str, def: &IndexDef) -> Result<String, String> {
+    if def.columns.is_empty() {
+        return Err("Pick at least one column.".into());
+    }
+    let name = match def.name.trim() {
+        "" => def.suggested_name(table),
+        n => n.to_string(),
+    };
+    let mut s = String::from("CREATE ");
+    if def.unique {
+        s += "UNIQUE ";
+    }
+    s += "INDEX ";
+    if def.concurrently {
+        s += "CONCURRENTLY ";
+    }
+    s += &format!("{} ON {}", ident(&name), qualified(schema, table));
+    let method = def.method.trim();
+    if !method.is_empty() && method != "btree" {
+        s += &format!(" USING {method}");
+    }
+    s += &format!(" ({})", def.columns.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", "));
+    let w = def.where_sql.trim();
+    if !w.is_empty() {
+        s += &format!(" WHERE {w}");
+    }
+    Ok(s)
+}
+
+pub fn drop_index_statement(schema: &str, index: &str) -> String {
+    format!("DROP INDEX {}", qualified(schema, index))
+}
+
 #[allow(dead_code)]
 pub fn egui_unused(_: &egui::Context) {}
 
@@ -536,5 +597,20 @@ mod tests {
             ]
         );
         assert!(column_statements(t, None, &ColumnDef { name: " ".into(), ..new.clone() }).is_err());
+    }
+
+    #[test]
+    fn builds_index_statements() {
+        let mut d = IndexDef { columns: vec!["email".into(), "name".into()], method: "btree".into(), ..Default::default() };
+        assert_eq!(
+            create_index_statement("public", "customers", &d).unwrap(),
+            "CREATE INDEX \"customers_email_name_idx\" ON \"public\".\"customers\" (\"email\", \"name\")"
+        );
+        d = IndexDef { name: "active_email".into(), unique: true, method: "hash".into(), where_sql: "deleted_at IS NULL".into(), concurrently: true, ..d };
+        assert_eq!(
+            create_index_statement("public", "customers", &d).unwrap(),
+            "CREATE UNIQUE INDEX CONCURRENTLY \"active_email\" ON \"public\".\"customers\" USING hash (\"email\", \"name\") WHERE deleted_at IS NULL"
+        );
+        assert!(create_index_statement("public", "customers", &IndexDef::default()).is_err());
     }
 }

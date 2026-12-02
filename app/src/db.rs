@@ -495,12 +495,19 @@ impl Worker {
                 Resp::Run { tab, results, error }
             }
             Req::Batch { tab, statements } => {
-                let mut sql = String::from("BEGIN;\n");
-                for s in &statements {
-                    sql.push_str(s);
-                    sql.push_str(";\n");
-                }
-                sql.push_str("COMMIT;");
+                // One statement is atomic on its own, and some (CREATE INDEX CONCURRENTLY)
+                // refuse to run inside a transaction block.
+                let sql = if let [one] = statements.as_slice() {
+                    one.clone()
+                } else {
+                    let mut sql = String::from("BEGIN;\n");
+                    for s in &statements {
+                        sql.push_str(s);
+                        sql.push_str(";\n");
+                    }
+                    sql.push_str("COMMIT;");
+                    sql
+                };
                 let result = match self.q(&sql) {
                     Ok(_) => Ok(()),
                     Err(e) => {
@@ -707,7 +714,7 @@ mod live_tests {
         assert!(missing.contains("Couldn't read the root certificate"), "{missing}");
         eprintln!("wrong name: {wrong_name}\nwrong CA: {wrong_ca}\nsystem: {system}");
     }
-    use crate::sql::{build_where, column_statements, drop_column_statement, ColumnDef, Filter, FilterOp};
+    use crate::sql::{build_where, column_statements, create_index_statement, drop_column_statement, drop_index_statement, ColumnDef, Filter, FilterOp, IndexDef};
 
     fn wait(h: &DbHandle) -> Resp {
         loop {
@@ -799,6 +806,21 @@ mod live_tests {
                 Some("id integer NO nextval('tc_test_id_seq'::regclass), amount numeric NO 0, label character varying NO 'x'::character varying")
             ),
             _ => panic!("columns query failed"),
+        }
+
+        // indexes: CONCURRENTLY works because a single statement skips BEGIN/COMMIT
+        let ix = IndexDef { columns: vec!["label".into(), "amount".into()], concurrently: true, where_sql: "amount > 0".into(), ..Default::default() };
+        let create = create_index_statement("public", "tc_test", &ix).unwrap();
+        h.send(Req::Batch { tab: 1, statements: vec![create.clone()] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        h.send(Req::Batch { tab: 1, statements: vec![create] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Err(_), .. }));
+        h.send(Req::Batch { tab: 1, statements: vec![drop_index_statement("public", "tc_test_label_amount_idx")] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        h.send(Req::Run { tab: 2, statements: vec!["SELECT count(*) FROM pg_indexes WHERE tablename = 'tc_test'".into()] });
+        match wait(&h) {
+            Resp::Run { results, error: None, .. } => assert_eq!(results[0].rows[0][0].as_deref(), Some("1")),
+            _ => panic!("index query failed"),
         }
 
         h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_test".into()] });

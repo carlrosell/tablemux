@@ -3,7 +3,7 @@
 use crate::db::{self, DataRequest, DbHandle, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
-use crate::sql::{self, ident, literal, qualified, ColumnDef, Filter, FilterOp};
+use crate::sql::{self, ident, literal, qualified, ColumnDef, Filter, FilterOp, IndexDef};
 use crate::theme::{
     self, alpha, button, chip, error_box, text_trunc, truncate, icon_button, icon_button_sized, icon_toggle, paint_icon, rgb, search_field,
     section_label, segmented, tag_color, text_on, Icon, Kind, Theme,
@@ -26,6 +26,7 @@ pub struct App {
     shot: Option<PathBuf>,
     /// Testing aid: (table to open, SQL to run, view) once connected.
     test_open: Option<(String, String, String)>,
+    idle_frames: u64,
     frame: u64,
     shot_requested: bool,
 }
@@ -148,6 +149,8 @@ enum Dialog {
     Confirm { title: String, message: String, statements: Vec<String>, drop_item: Option<(String, String)>, tab: u64 },
     /// Add a column (`orig` is None) or change one.
     Column { tab: u64, schema: String, table: String, orig: Option<ColumnDef>, form: ColumnDef, error: Option<String>, running: bool },
+    /// Create an index; `columns` are the table's columns to pick from.
+    Index { tab: u64, schema: String, table: String, columns: Vec<String>, form: IndexDef, error: Option<String>, running: bool },
     Preview { sql: String },
     Databases { list: Option<Vec<String>>, filter: String },
     OpenAnything { filter: String },
@@ -249,7 +252,7 @@ impl App {
                 f.conn.ssl_root_cert = "~/certs/global-bundle.pem".into();
             }
         }
-        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0, shot_requested: false }
+        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0, shot_requested: false, idle_frames: 0 }
     }
 
     fn connect(&mut self, ctx: &egui::Context, mut conn: Connection) {
@@ -268,7 +271,9 @@ impl App {
         // wait for connecting and loading to finish (up to frame 600) so slow setups such
         // as SSH tunnels are captured in their final state
         let busy = self.ws.as_ref().is_some_and(|w| w.status == Status::Connecting || w.db.pending > 0);
-        if !self.shot_requested && self.frame >= 120 && (!busy || self.frame >= 600) {
+        // ...and then 40 quiet frames, so dialogs opened by the last response finish fading in
+        self.idle_frames = if busy { 0 } else { self.idle_frames + 1 };
+        if !self.shot_requested && self.frame >= 120 && (self.idle_frames >= 40 || self.frame >= 600) {
             self.shot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
@@ -1205,9 +1210,9 @@ impl Workspace {
                     }
                 }
                 Resp::Batch { tab, result } => {
-                    // The column editor stays open while its statements run, to show an error in place.
+                    // The column and index editors stay open while their statements run, to show an error in place.
                     let mut in_dialog = false;
-                    if let Some(Dialog::Column { tab: dt, running, error, .. }) = &mut self.dialog {
+                    if let Some(Dialog::Column { tab: dt, running, error, .. } | Dialog::Index { tab: dt, running, error, .. }) = &mut self.dialog {
                         if *dt == tab && *running {
                             *running = false;
                             in_dialog = true;
@@ -2484,6 +2489,91 @@ impl Workspace {
                     });
                 });
             }
+            Dialog::Index { tab, schema, table, columns, form, error, running } => {
+                let statement = sql::create_index_statement(schema, table, form);
+                modal("index", theme).show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    modal_title(ui, theme, "Add index", &format!("A new index on {table}."));
+                    let fw = 380.0;
+                    form_row(ui, theme, "Columns", |ui| {
+                        ui.allocate_ui(egui::vec2(fw, 30.0), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for c in columns.iter() {
+                                    let pos = form.columns.iter().position(|x| x == c);
+                                    let text = match pos {
+                                        Some(i) => format!("{}. {c}", i + 1),
+                                        None => c.clone(),
+                                    };
+                                    if ui.selectable_label(pos.is_some(), text).clicked() {
+                                        match pos {
+                                            Some(i) => {
+                                                form.columns.remove(i);
+                                            }
+                                            None => form.columns.push(c.clone()),
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    form_row(ui, theme, "Name", |ui| {
+                        let hint = form.suggested_name(table);
+                        ui.add(field(&mut form.name, &hint, fw));
+                    });
+                    form_row(ui, theme, "Method", |ui| {
+                        egui::ComboBox::from_id_salt("ixmethod").selected_text(form.method.as_str()).width(120.0).show_ui(ui, |ui| {
+                            for m in sql::INDEX_METHODS {
+                                if ui.selectable_label(form.method == *m, *m).clicked() {
+                                    form.method = m.to_string();
+                                }
+                            }
+                        });
+                        ui.add_space(12.0);
+                        ui.checkbox(&mut form.unique, RichText::new("Unique").color(theme.muted));
+                    });
+                    form_row(ui, theme, "Only rows where", |ui| {
+                        ui.add(field(&mut form.where_sql, "Optional. SQL, such as deleted_at IS NULL", fw));
+                    });
+                    form_row(ui, theme, "", |ui| {
+                        ui.checkbox(&mut form.concurrently, RichText::new("Build without blocking writes (CONCURRENTLY)").color(theme.muted));
+                    });
+                    if form.concurrently {
+                        form_row(ui, theme, "", |ui| {
+                            ui.label(RichText::new("Slower. If it fails, PostgreSQL leaves an invalid index to drop.").size(11.5).color(theme.faint));
+                        });
+                    }
+                    ui.add_space(10.0);
+                    Frame::new().fill(theme.input_bg).corner_radius(8).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0_f32, theme.grid_line)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match &statement {
+                            Ok(st) => ui.label(RichText::new(format!("{st};")).monospace().size(12.0).color(theme.sql.text)),
+                            Err(e) => ui.label(RichText::new(e).size(12.0).color(theme.faint)),
+                        };
+                    });
+                    if let Some(e) = error {
+                        ui.add_space(8.0);
+                        error_box(ui, theme, e);
+                    }
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_enabled_ui(statement.is_ok() && !*running, |ui| {
+                                if button(ui, theme, Kind::Primary, None, if *running { "Building…" } else { "Add index" }, None).clicked() {
+                                    if let Ok(st) = &statement {
+                                        self.history.push(st.clone());
+                                        self.db.send(Req::Batch { tab: *tab, statements: vec![st.clone()] });
+                                        *running = true;
+                                        *error = None;
+                                    }
+                                }
+                            });
+                            if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+            }
             Dialog::Preview { sql } => {
                 modal("preview", theme).show(ctx, |ui| {
                     ui.set_width(660.0);
@@ -3545,12 +3635,19 @@ fn draw_filters(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, act
 
 /// Testing aid: TABLEMUX_TEST_COLUMN opens the column editor once: "+" to add a
 /// column, "<name>" to edit one, or "<name>:<type>" to edit one with a new type.
+/// TABLEMUX_TEST_INDEX="<col>,<col>" opens the index editor with those columns.
 fn test_column_dialog(tab: u64, t: &TableTab, s: &Structure) -> Option<Dialog> {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let v = std::env::var("TABLEMUX_TEST_COLUMN").ok()?;
-    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    let index = std::env::var("TABLEMUX_TEST_INDEX").ok();
+    let v = std::env::var("TABLEMUX_TEST_COLUMN").ok();
+    if (index.is_none() && v.is_none()) || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
+    if let Some(cols) = index {
+        let form = IndexDef { columns: cols.split(',').map(String::from).collect(), method: "btree".into(), ..Default::default() };
+        return Some(index_dialog(tab, t, s, form));
+    }
+    let v = v?;
     let (orig, form) = if v == "+" {
         (None, ColumnDef { name: "loyalty_points".into(), data_type: "integer".into(), not_null: true, default: "0".into(), comment: String::new() })
     } else {
@@ -3566,9 +3663,19 @@ fn test_column_dialog(tab: u64, t: &TableTab, s: &Structure) -> Option<Dialog> {
     Some(Dialog::Column { tab, schema: t.schema.clone(), table: t.name.clone(), orig, form, error: None, running: false })
 }
 
+fn index_dialog(tab: u64, t: &TableTab, s: &Structure, form: IndexDef) -> Dialog {
+    let columns = (0..s.columns.rows.len()).map(|r| value_at(&s.columns, r, "column_name")).collect();
+    Dialog::Index { tab, schema: t.schema.clone(), table: t.name.clone(), columns, form, error: None, running: false }
+}
+
+/// The value of column `name` in row `r`, or "" for NULL.
+fn value_at(res: &QueryResult, r: usize, name: &str) -> String {
+    res.columns.iter().position(|c| c == name).and_then(|i| res.rows[r].get(i).cloned().flatten()).unwrap_or_default()
+}
+
 /// The column editor's starting values for row `r` of the structure's column list.
 fn column_def(res: &QueryResult, r: usize) -> ColumnDef {
-    let get = |name: &str| res.columns.iter().position(|c| c == name).and_then(|i| res.rows[r].get(i).cloned().flatten()).unwrap_or_default();
+    let get = |name: &str| value_at(res, r, name);
     ColumnDef {
         name: get("column_name"),
         data_type: get("data_type"),
@@ -3631,6 +3738,14 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, a
                         }
                     });
                 }
+                if is_table && title == "Indexes" {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(20.0);
+                        if button(ui, theme, Kind::Secondary, Some(Icon::Plus), "Add index", None).clicked() {
+                            acts.push(Act::Dialog(index_dialog(id, t, s, IndexDef { method: "btree".into(), ..Default::default() })));
+                        }
+                    });
+                }
             });
             ui.add_space(8.0);
             let width = ui.available_width() - 40.0;
@@ -3642,6 +3757,7 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, a
             } else {
                 let h = (res.rows.len() as f32) * theme.row_height + theme.row_height + 10.0;
                 let edit_columns = is_table && title == "Columns";
+                let edit_indexes = is_table && title == "Indexes";
                 let mut events = Vec::new();
                 let card = Frame::new()
                     .corner_radius(10)
@@ -3660,7 +3776,13 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, a
                             .map(|c| GridCol { name: c.replace('_', " "), type_name: String::new(), sort: None, numeric: false })
                             .collect();
                         let mut gs = GridState::default();
-                        let row_menu: &[&str] = if edit_columns { &["Edit column…", "!Drop column…"] } else { &[] };
+                        let row_menu: &[&str] = if edit_columns {
+                            &["Edit column…", "!Drop column…"]
+                        } else if edit_indexes {
+                            &["!Drop index…"]
+                        } else {
+                            &[]
+                        };
                         events = Grid { id: &format!("struct-{title}-{id}"), columns: &cols, n_rows: res.rows.len(), editable: false, row_numbers: false, first_row_number: 0, row_menu }
                             .show(ui, theme, &mut gs, &|r, c| {
                                 (res.rows[r].get(c).cloned().flatten().map(Cell::Text).unwrap_or(Cell::Null), Mark::Normal)
@@ -3691,6 +3813,29 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, a
                                 }));
                             }
                         }
+                        GridEvent::RowMenu { row: r, item: 0 } if edit_indexes => {
+                            let name = value_at(res, r, "index_name");
+                            // Indexes behind a primary key or unique constraint go with the constraint.
+                            let constraint = (0..s.constraints.rows.len())
+                                .map(|i| (value_at(&s.constraints, i, "constraint_name"), value_at(&s.constraints, i, "constraint_type")))
+                                .find(|(n, _)| *n == name);
+                            acts.push(Act::Dialog(match constraint {
+                                Some((_, kind)) => Dialog::Confirm {
+                                    title: format!("Drop constraint {name}?"),
+                                    message: format!("This index belongs to the {kind} constraint of the same name, so the constraint is dropped with it."),
+                                    statements: vec![format!("ALTER TABLE {} DROP CONSTRAINT {}", qualified(&t.schema, &t.name), ident(&name))],
+                                    drop_item: None,
+                                    tab: id,
+                                },
+                                None => Dialog::Confirm {
+                                    title: format!("Drop index {name}?"),
+                                    message: "Queries that used it may get slower. You can create it again later.".into(),
+                                    statements: vec![sql::drop_index_statement(&t.schema, &name)],
+                                    drop_item: None,
+                                    tab: id,
+                                },
+                            }));
+                        }
                         _ => {}
                     }
                 }
@@ -3701,7 +3846,7 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, a
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
                 ui.label(
-                    RichText::new("Double-click a column to change it, or right-click it to drop it. Editing indexes and constraints comes later; use a SQL query for now.")
+                    RichText::new("Double-click a column to change it. Right-click a column or index to drop it. Change constraints with a SQL query.")
                         .size(12.0)
                         .color(theme.faint),
                 );

@@ -58,7 +58,11 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Generated SQL | shown live in the dialog; order: RENAME, DROP DEFAULT (if the type and default both change), TYPE … USING col::type, SET/DROP DEFAULT, SET/DROP NOT NULL, COMMENT |
 | Transaction | all statements of one change run in one transaction; on error nothing changes and the dialog shows the error |
 | Pending data edits | must be committed or discarded first |
-| Indexes, constraints | read-only; change them with a SQL query |
+| Index editing | tables only: Add index; right-click → Drop index… |
+| Index options | columns in the order picked, name (empty: `<table>_<cols>_idx`, or `_key` when unique), method btree/hash/gin/gist/brin, unique, partial WHERE, CONCURRENTLY |
+| Single statements | run without BEGIN/COMMIT (still atomic), so CREATE INDEX CONCURRENTLY works |
+| Indexes behind a constraint | dropping one drops its PRIMARY KEY / UNIQUE constraint (ALTER TABLE … DROP CONSTRAINT), after a warning |
+| Constraints | read-only; change them with a SQL query |
 
 ## SQL editor
 | Rule | Value |
