@@ -73,6 +73,19 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Several statements | one result tab each, stop at the first error |
 | Statement splitting | `;` outside quotes, comments and $$ blocks |
 
+## Updates
+| Rule | Value |
+|---|---|
+| Source | `api.github.com/repos/carlrosell/tablemux/releases/latest`, asset `TableMux-<version>-macos-arm64.zip` |
+| Automatic check | at launch, at most once every 24 h; failures stay silent; off with "Check every day" (prefs.json `check_updates`) |
+| Manual check | "Check for updates" on the connection screen; shows "up to date" or the error |
+| Offered when | the release's version (tag without `v`) is higher than the running one |
+| Download | system curl, HTTPS only, 15 min limit, progress from the file size |
+| Install check | `codesign --verify --deep --strict` with requirement: Apple-anchored, identifier `app.tablemux`, team `8JSX675783`; Info.plist version must equal the release version |
+| Swap | unpacked with ditto into `.TableMux-update-<pid>` next to the app, then two renames; the old copy is removed |
+| Refused when | not running from a .app bundle, macOS App Translocation (run from Downloads), or the folder isn't writable |
+| Restart | `open -n` on the new app, then the old one quits |
+
 ## Look
 | Value | Number |
 |---|---|

@@ -3,6 +3,7 @@
 use crate::db::{self, DataRequest, DbHandle, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
+use crate::update::{self, Updater};
 use crate::sql::{self, ident, literal, qualified, ColumnDef, Filter, FilterOp, IndexDef};
 use crate::theme::{
     self, alpha, button, chip, error_box, text_trunc, truncate, icon_button, icon_button_sized, icon_toggle, paint_icon, rgb, search_field,
@@ -27,6 +28,7 @@ pub struct App {
     /// Testing aid: (table to open, SQL to run, view) once connected.
     test_open: Option<(String, String, String)>,
     idle_frames: u64,
+    updater: Updater,
     frame: u64,
     shot_requested: bool,
 }
@@ -252,7 +254,7 @@ impl App {
                 f.conn.ssl_root_cert = "~/certs/global-bundle.pem".into();
             }
         }
-        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0, shot_requested: false, idle_frames: 0 }
+        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0, shot_requested: false, idle_frames: 0, updater: Updater::new(&cc.egui_ctx) }
     }
 
     fn connect(&mut self, ctx: &egui::Context, mut conn: Connection) {
@@ -268,12 +270,13 @@ impl App {
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };
         ctx.request_repaint();
-        // wait for connecting and loading to finish (up to frame 600) so slow setups such
+        // wait for connecting and loading to finish (up to 20 s) so slow setups such
         // as SSH tunnels are captured in their final state
-        let busy = self.ws.as_ref().is_some_and(|w| w.status == Status::Connecting || w.db.pending > 0);
+        let busy = self.ws.as_ref().is_some_and(|w| w.status == Status::Connecting || w.db.pending > 0) || self.updater.busy();
         // ...and then 40 quiet frames, so dialogs opened by the last response finish fading in
         self.idle_frames = if busy { 0 } else { self.idle_frames + 1 };
-        if !self.shot_requested && self.frame >= 120 && (self.idle_frames >= 40 || self.frame >= 600) {
+        let secs = ctx.input(|i| i.time);
+        if !self.shot_requested && self.frame >= 120 && (self.idle_frames >= 40 || secs >= 20.0) {
             self.shot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
@@ -288,7 +291,7 @@ impl App {
                 eprintln!("could not save screenshot: {e}");
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if self.frame > 1500 {
+        } else if secs > 40.0 {
             eprintln!("screenshot never arrived");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -315,6 +318,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.screenshot(ctx);
+        self.updater.poll(ctx);
+        if self.updater.relaunch() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let theme = &self.theme;
         if let Some(ws) = &mut self.ws {
             ws.poll(ctx);
@@ -341,7 +348,7 @@ impl eframe::App for App {
                 self.ws = None;
             }
         } else {
-            draw_welcome(ctx, theme, &mut self.store, &mut self.welcome);
+            draw_welcome(ctx, theme, &mut self.store, &mut self.welcome, &mut self.updater);
             if let Some(conn) = take_connect_request(&mut self.welcome) {
                 self.connect(ctx, conn);
             }
@@ -412,7 +419,7 @@ fn modal_title(ui: &mut egui::Ui, theme: &Theme, title: &str, subtitle: &str) {
     ui.add_space(14.0);
 }
 
-fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welcome) {
+fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welcome, up: &mut Updater) {
     egui::CentralPanel::default()
         .frame(Frame::new().fill(theme.window_bg).inner_margin(Margin { left: 48, right: 48, top: 32, bottom: 24 }))
         .show(ctx, |ui| {
@@ -422,11 +429,15 @@ fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut W
                     crate::icon::wordmark(ui, 30.0, theme.text);
                     ui.add_space(8.0);
                     let n = store.connections.len();
-                    ui.label(
-                        RichText::new(if n == 1 { "1 saved PostgreSQL server".to_string() } else { format!("{n} saved PostgreSQL servers") })
-                            .size(12.0)
-                            .color(theme.faint),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let servers = if n == 1 { "1 saved PostgreSQL server".to_string() } else { format!("{n} saved PostgreSQL servers") };
+                        ui.label(RichText::new(format!("{servers}  ·  Version {}  ·", update::current_version())).size(12.0).color(theme.faint));
+                        let check = ui.add_enabled(!up.busy(), egui::Link::new(RichText::new("Check for updates").size(12.0).color(theme.accent)));
+                        if check.clicked() {
+                            up.check(ui.ctx(), true);
+                        }
+                    });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -442,6 +453,7 @@ fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut W
                 });
             });
             ui.add_space(22.0);
+            draw_update_banner(ui, theme, up);
             if !store.connections.is_empty() {
                 ui.horizontal(|ui| {
                     search_field(ui, theme, &mut w.search, "Search connections", 320.0);
@@ -663,6 +675,94 @@ enum ConnMenu {
 }
 
 /// The actions for one saved connection (right-click menu and the "⋯" button).
+/// What the updater is doing, above the connection list. Nothing while idle.
+fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
+    use update::State;
+    let current = update::current_version();
+    let (title, detail, failed) = match &up.state {
+        State::Idle => return,
+        State::Checking { manual: false } => return,
+        State::Checking { manual: true } => ("Checking for updates…".to_string(), String::new(), false),
+        State::UpToDate => (format!("TableMux {current} is up to date"), String::new(), false),
+        State::Available(r) => (format!("TableMux {} is available", r.version), format!("You have {current}. Installing takes a few seconds and restarts TableMux."), false),
+        State::Downloading { release, .. } => (format!("Downloading TableMux {}…", release.version), String::new(), false),
+        State::Verifying(r) => (format!("Installing TableMux {}…", r.version), "Checking the developer signature".into(), false),
+        State::Installed(_) => ("Restarting…".to_string(), String::new(), false),
+        State::Failed { message, .. } => ("The update didn't work".to_string(), message.clone(), true),
+    };
+    let edge = if failed { theme.error } else { theme.accent };
+    let mut dismiss = false;
+    Frame::new()
+        .fill(alpha(edge, 22))
+        .stroke(Stroke::new(1.0_f32, alpha(edge, 110)))
+        .corner_radius(12)
+        .inner_margin(Margin { left: 16, right: 14, top: 12, bottom: 12 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 15.0, alpha(edge, 40));
+                paint_icon(ui.painter(), r.shrink(8.0), if failed { Icon::Close } else { Icon::Refresh }, edge);
+                ui.add_space(6.0);
+                // leave room for the buttons on the right; long messages wrap
+                let text_w = (ui.available_width() - 560.0).max(260.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(text_w);
+                    ui.label(RichText::new(&title).size(13.5).strong().color(theme.text));
+                    if !detail.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(theme.muted)).wrap());
+                    }
+                    if let State::Downloading { release, done } = &up.state {
+                        let got = done.load(std::sync::atomic::Ordering::Relaxed);
+                        let frac = if release.zip_size > 0 { (got as f32 / release.zip_size as f32).min(1.0) } else { 0.0 };
+                        ui.add_space(4.0);
+                        ui.add(egui::ProgressBar::new(frac).desired_width(260.0).desired_height(6.0).fill(theme.accent));
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let page = match &up.state {
+                        State::Available(r) => Some(r.page.clone()),
+                        State::Failed { release: Some(r), .. } => Some(r.page.clone()),
+                        _ => None,
+                    };
+                    match &up.state {
+                        State::Available(_) => {
+                            if button(ui, theme, Kind::Primary, None, "Install and restart", None).clicked() {
+                                up.install(ui.ctx());
+                            }
+                        }
+                        State::UpToDate | State::Failed { .. } => {
+                            if icon_button(ui, theme, Icon::Close, "Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                            if matches!(up.state, State::Failed { release: Some(_), .. }) && button(ui, theme, Kind::Secondary, None, "Try again", None).clicked() {
+                                up.install(ui.ctx());
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(p) = page.filter(|p| !p.is_empty()) {
+                        let label = if failed { "Download from GitHub" } else { "What's new" };
+                        if button(ui, theme, Kind::Ghost, None, label, None).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(p));
+                        }
+                    }
+                    if matches!(up.state, State::UpToDate | State::Available(_) | State::Failed { .. }) {
+                        let mut auto = up.auto;
+                        if ui.checkbox(&mut auto, RichText::new("Check every day").size(12.0).color(theme.muted)).changed() {
+                            up.set_auto(auto);
+                        }
+                    }
+                });
+            });
+        });
+    ui.add_space(14.0);
+    if dismiss {
+        up.state = State::Idle;
+    }
+}
+
 fn conn_menu(ui: &mut egui::Ui, theme: &Theme) -> Option<ConnMenu> {
     ui.set_min_width(170.0);
     let mut choice = None;

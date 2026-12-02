@@ -52,6 +52,16 @@ Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
 3. The app is signed and notarized by Apple. The first time, macOS asks you to
    confirm opening an app downloaded from the internet. Click **Open**.
 
+### Updates
+
+From 0.4, TableMux checks GitHub for a new release once a day when it starts, and
+shows a banner on the connection screen when one is out. **Install and restart**
+downloads it, checks that it's signed by the same developer, replaces the app and
+reopens it. Use **Check for updates** under the TableMux logo to check now, and
+untick **Check every day** to stop the automatic check. The check only asks GitHub
+for the latest release; nothing about you or your databases is sent. Version 0.3
+and earlier need updating by hand once.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -131,6 +141,7 @@ the **Open Anyway** prompt on first launch.
 | `app/src/sql.rs` | Statement splitting, highlighting, filter SQL, CSV |
 | `app/src/model.rs` | Saved connections and preferences |
 | `app/src/tunnel.rs` | SSH tunnels through the system `ssh` |
+| `app/src/update.rs` | In-app updates from GitHub Releases |
 | `app/src/theme.rs` | Colours, fonts and widgets for both themes |
 | `app/MECHANICS.md` | The exact rules the app follows (paging, filters, editing, fonts) |
 

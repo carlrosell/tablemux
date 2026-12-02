@@ -7,6 +7,7 @@ mod secrets;
 mod sql;
 mod theme;
 mod tunnel;
+mod update;
 
 use eframe::egui;
 use std::path::PathBuf;

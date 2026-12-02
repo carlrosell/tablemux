@@ -321,22 +321,39 @@ fn prefs_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("prefs.json"))
 }
 
-/// Dark appearance unless the person switched to light.
-pub fn load_dark_pref() -> bool {
+fn prefs() -> serde_json::Map<String, serde_json::Value> {
     prefs_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("dark").and_then(|d| d.as_bool()))
-        .unwrap_or(true)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn pref_bool(key: &str, default: bool) -> bool {
+    prefs().get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+pub fn pref_u64(key: &str) -> Option<u64> {
+    prefs().get(key).and_then(|v| v.as_u64())
+}
+
+/// Sets one preference, keeping the others.
+pub fn set_pref(key: &str, value: serde_json::Value) {
+    let Some(p) = prefs_path() else { return };
+    let mut all = prefs();
+    all.insert(key.to_string(), value);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, serde_json::Value::Object(all).to_string());
+}
+
+/// Dark appearance unless the person switched to light.
+pub fn load_dark_pref() -> bool {
+    pref_bool("dark", true)
 }
 
 pub fn save_dark_pref(dark: bool) {
-    if let Some(p) = prefs_path() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(p, serde_json::json!({ "dark": dark }).to_string());
-    }
+    set_pref("dark", serde_json::json!(dark));
 }
 
 /// Saved connections. On macOS the list holds no passwords: they live in the Keychain
