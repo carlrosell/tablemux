@@ -3,6 +3,7 @@ mod db;
 mod grid;
 mod icon;
 mod model;
+mod secrets;
 mod sql;
 mod theme;
 mod tunnel;

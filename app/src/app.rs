@@ -47,6 +47,8 @@ struct ConnForm {
     test: TestState,
     show_bootstrap: bool,
     limit_text: String,
+    /// False when saved passwords couldn't be read; saving then keeps them as they are.
+    secrets_read: bool,
 }
 
 enum TestState {
@@ -242,7 +244,9 @@ impl App {
         App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0 }
     }
 
-    fn connect(&mut self, ctx: &egui::Context, conn: Connection) {
+    fn connect(&mut self, ctx: &egui::Context, mut conn: Connection) {
+        // A failed read shows up as a login error, which says what to fix.
+        let _ = conn.fill_secrets();
         if conn.password_mode == PasswordMode::AskEveryTime && conn.password.is_empty() {
             self.welcome.ask_password = Some((conn, String::new()));
             return;
@@ -564,14 +568,21 @@ fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut W
             });
             if let Some(i) = edit {
                 let c = store.connections[i].clone();
-                w.form = Some(ConnForm { limit_text: limit_text(&c), conn: c, is_new: false, test: TestState::Idle, show_bootstrap: false });
+                let mut c = c;
+                let read = c.fill_secrets();
+                w.form = Some(ConnForm {
+                    limit_text: limit_text(&c),
+                    conn: c,
+                    is_new: false,
+                    test: read.clone().err().map(TestState::Failed).unwrap_or(TestState::Idle),
+                    show_bootstrap: false,
+                    secrets_read: read.is_ok(),
+                });
             }
             if let Some(i) = duplicate {
-                let mut c = store.connections[i].clone();
-                c.id = crate::model::new_id();
-                c.name = format!("{} copy", c.display_name());
-                store.connections.insert(i + 1, c);
-                let _ = store.save();
+                if let Err(e) = store.duplicate(i) {
+                    w.error = Some(e);
+                }
             }
         });
 
@@ -608,9 +619,8 @@ fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut W
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, theme, Kind::Danger, None, "Delete", None).clicked() {
-                        if i < store.connections.len() {
-                            store.connections.remove(i);
-                            let _ = store.save();
+                        if let Err(e) = store.remove(i) {
+                            w.error = Some(e);
                         }
                         w.selected = None;
                         close = true;
@@ -664,7 +674,7 @@ fn limit_text(c: &Connection) -> String {
 
 fn open_new_form(w: &mut Welcome) {
     let c = Connection::default();
-    w.form = Some(ConnForm { limit_text: String::new(), conn: c, is_new: true, test: TestState::Idle, show_bootstrap: false });
+    w.form = Some(ConnForm { limit_text: String::new(), conn: c, is_new: true, test: TestState::Idle, show_bootstrap: false, secrets_read: true });
 }
 
 fn form_row(ui: &mut egui::Ui, theme: &Theme, label: &str, add: impl FnOnce(&mut egui::Ui)) {
@@ -710,7 +720,7 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.label(RichText::new(if form.is_new { "New PostgreSQL connection" } else { "Edit connection" }).size(17.0).strong().color(theme.text));
-                ui.label(RichText::new("Saved on this Mac. Passwords stay in a private file.").size(12.0).color(theme.muted));
+                ui.label(RichText::new(if crate::secrets::AVAILABLE { "Saved on this Mac. Passwords go in your Keychain." } else { "Saved on this Mac. Passwords stay in a private file." }).size(12.0).color(theme.muted));
             });
         });
         ui.add_space(18.0);
@@ -884,9 +894,10 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
     }
     if save || connect {
         let c = form.conn.clone();
-        store.upsert(c.clone());
-        if let Err(e) = store.save() {
-            w.error = Some(format!("Couldn't save connections: {e}"));
+        if let Err(e) = store.upsert(c.clone(), form.secrets_read) {
+            // keep the form open so nothing typed is lost
+            form.test = TestState::Failed(e);
+            return;
         }
         w.selected = store.connections.iter().position(|x| x.id == c.id);
         w.form = None;
@@ -967,7 +978,7 @@ fn draw_url_import(ctx: &egui::Context, theme: &Theme, w: &mut Welcome) {
     });
     if let Some(c) = parsed {
         w.url = None;
-        w.form = Some(ConnForm { limit_text: String::new(), conn: c, is_new: true, test: TestState::Idle, show_bootstrap: false });
+        w.form = Some(ConnForm { limit_text: String::new(), conn: c, is_new: true, test: TestState::Idle, show_bootstrap: false, secrets_read: true });
     } else if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
         w.url = None;
     }

@@ -8,7 +8,9 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | Saved per connection | name, status colour, tag, host/socket, port, user, password mode, database, SSL mode, limit rows, show system schemas, startup (bootstrap) commands, SSH tunnel |
 | Default status colour | #F8F8F8 |
 | Tags | local, development, testing, staging, production |
-| Password modes | store (in a private file, not the keychain), ask every time, no password |
+| Password modes | save in Keychain, ask every time, no password |
+| Saved passwords | macOS Keychain, service "TableMux", account = connection id (SSH: id + ":ssh"); connections.json holds none |
+| Passwords from older versions | moved from connections.json to the Keychain on first start; one that can't be moved stays in the file |
 | SSL modes | disable / preferred / required (verify-ca and verify-full are not in this version) |
 | Bootstrap commands | run right after connecting |
 | Import from URL | a postgres:// address fills the form |
@@ -16,7 +18,7 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | SSH tunnel | runs the Mac's `ssh`, so ~/.ssh/config, the SSH agent, keys and known_hosts apply |
 | SSH host, port, user | empty port or user = ssh's default or ~/.ssh/config |
 | SSH key | empty = SSH agent and default keys; the menu lists ~/.ssh keys that have a .pub file |
-| SSH password | used for a password login or a key passphrase; stored like the database password |
+| SSH password | used for a password login or a key passphrase; saved in the Keychain |
 | Database host with SSH | as seen from the SSH server; a /path is a Unix socket there |
 | Unknown SSH server | trusted the first time; a changed key is refused |
 | SSH tunnel lifetime | one per open connection; closes on disconnect, quit or crash |

@@ -1,5 +1,6 @@
 //! Saved connections and their file on disk.
 
+use crate::secrets;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -42,7 +43,7 @@ pub enum PasswordMode {
 impl PasswordMode {
     pub fn label(self) -> &'static str {
         match self {
-            PasswordMode::Store => "Store password",
+            PasswordMode::Store => if secrets::AVAILABLE { "Save in Keychain" } else { "Store password" },
             PasswordMode::AskEveryTime => "Ask every time",
             PasswordMode::NoPassword => "No password",
         }
@@ -136,6 +137,54 @@ impl Connection {
             self.name.clone()
         }
     }
+    /// Loads saved passwords that aren't filled in yet. Saved connections keep their
+    /// passwords in the Keychain, so call this before connecting or editing.
+    pub fn fill_secrets(&mut self) -> Result<(), String> {
+        if !secrets::AVAILABLE {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        if self.password_mode == PasswordMode::Store && self.password.is_empty() {
+            match secrets::get(&secrets::db_account(&self.id)) {
+                Ok(p) => self.password = p.unwrap_or_default(),
+                Err(e) => result = Err(e),
+            }
+        }
+        if self.ssh.password.is_empty() && !self.ssh.host.trim().is_empty() {
+            match secrets::get(&secrets::ssh_account(&self.id)) {
+                Ok(p) => self.ssh.password = p.unwrap_or_default(),
+                Err(e) => result = Err(e),
+            }
+        }
+        result
+    }
+
+    /// Saves this connection's passwords in the Keychain. With `delete_empty`, an empty
+    /// password removes the saved one (the person cleared it); without it, empty ones
+    /// are left alone (they may just not have been readable).
+    fn save_secrets(&self, delete_empty: bool) -> Result<(), String> {
+        let name = self.display_name();
+        let db = secrets::db_account(&self.id);
+        if self.password_mode == PasswordMode::Store && !self.password.is_empty() {
+            secrets::set(&db, &format!("TableMux: {name}"), &self.password)?;
+        } else if delete_empty || self.password_mode != PasswordMode::Store {
+            secrets::delete(&db)?;
+        }
+        let ssh = secrets::ssh_account(&self.id);
+        if !self.ssh.password.is_empty() {
+            secrets::set(&ssh, &format!("TableMux: {name} (SSH)"), &self.ssh.password)?;
+        } else if delete_empty {
+            secrets::delete(&ssh)?;
+        }
+        Ok(())
+    }
+
+    fn without_secrets(mut self) -> Connection {
+        self.password.clear();
+        self.ssh.password.clear();
+        self
+    }
+
     pub fn row_limit(&self) -> u32 {
         if self.limit_rows == 0 { DEFAULT_ROW_LIMIT } else { self.limit_rows }
     }
@@ -237,6 +286,10 @@ pub fn new_id() -> String {
 /// Settings folder. The app was called Tablecraft before; its folder is moved over once
 /// so saved connections and preferences survive the rename.
 fn config_dir() -> Option<PathBuf> {
+    // Testing aid: keep settings somewhere else (this also switches the Keychain service).
+    if let Some(dir) = std::env::var_os("TABLEMUX_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
     let base = dirs::config_dir()?;
     let dir = base.join("TableMux");
     let old = base.join("Tablecraft");
@@ -268,6 +321,8 @@ pub fn save_dark_pref(dark: bool) {
     }
 }
 
+/// Saved connections. On macOS the list holds no passwords: they live in the Keychain
+/// and `Connection::fill_secrets` loads them when needed.
 pub struct Store {
     pub connections: Vec<Connection>,
     path: Option<PathBuf>,
@@ -281,7 +336,76 @@ impl Store {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Store { connections, path }
+        let mut store = Store { connections, path };
+        store.move_passwords_to_keychain();
+        store
+    }
+
+    /// Versions before 0.4 kept passwords in connections.json. Move them to the
+    /// Keychain; one that can't be moved stays in the file so it isn't lost.
+    fn move_passwords_to_keychain(&mut self) {
+        if !secrets::AVAILABLE {
+            return;
+        }
+        let mut moved = false;
+        for c in &mut self.connections {
+            if c.password.is_empty() && c.ssh.password.is_empty() {
+                continue;
+            }
+            if c.save_secrets(false).is_ok() {
+                *c = c.clone().without_secrets();
+                moved = true;
+            }
+        }
+        if moved {
+            let _ = self.save();
+        }
+    }
+
+    /// Adds or replaces a connection and saves its passwords. `delete_empty`: see
+    /// `Connection::save_secrets`.
+    pub fn upsert(&mut self, c: Connection, delete_empty: bool) -> Result<(), String> {
+        let c = if secrets::AVAILABLE {
+            c.save_secrets(delete_empty)?;
+            c.without_secrets()
+        } else {
+            c
+        };
+        if let Some(existing) = self.connections.iter_mut().find(|x| x.id == c.id) {
+            *existing = c;
+        } else {
+            self.connections.push(c);
+        }
+        self.save()
+    }
+
+    /// Copies a connection, with its saved passwords, right after the original.
+    pub fn duplicate(&mut self, i: usize) -> Result<(), String> {
+        let Some(mut c) = self.connections.get(i).cloned() else { return Ok(()) };
+        let read = c.fill_secrets();
+        c.id = new_id();
+        c.name = format!("{} copy", c.display_name());
+        if secrets::AVAILABLE {
+            c.save_secrets(false)?;
+            c = c.without_secrets();
+        }
+        self.connections.insert(i + 1, c);
+        self.save()?;
+        read
+    }
+
+    /// Removes a connection and its saved passwords.
+    pub fn remove(&mut self, i: usize) -> Result<(), String> {
+        if i >= self.connections.len() {
+            return Ok(());
+        }
+        let c = self.connections.remove(i);
+        self.save()?;
+        if secrets::AVAILABLE {
+            secrets::delete(&secrets::db_account(&c.id))?;
+            secrets::delete(&secrets::ssh_account(&c.id))?;
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -305,18 +429,60 @@ impl Store {
         Ok(())
     }
 
-    pub fn upsert(&mut self, c: Connection) {
-        if let Some(existing) = self.connections.iter_mut().find(|x| x.id == c.id) {
-            *existing = c;
-        } else {
-            self.connections.push(c);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uses the real Keychain (service "TableMux (test)"), so it only runs with
+    /// TABLEMUX_TEST_KEYCHAIN=1.
+    #[test]
+    fn passwords_move_to_the_keychain_and_follow_the_connection() {
+        if std::env::var_os("TABLEMUX_TEST_KEYCHAIN").is_none() || !secrets::AVAILABLE {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tablemux-keychain-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("TABLEMUX_CONFIG_DIR", &dir);
+        let file = dir.join("connections.json");
+        // a file written by 0.3, with passwords in it
+        let mut old = Connection { id: format!("T{}", new_id()), name: "old".into(), password: "db-secret".into(), ..Default::default() };
+        old.ssh = Ssh { enabled: true, host: "bastion".into(), password: "ssh-secret".into(), ..Default::default() };
+        std::fs::write(&file, serde_json::to_string(&vec![old.clone()]).unwrap()).unwrap();
+
+        let mut store = Store::load();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("db-secret") && !text.contains("ssh-secret"), "file still has passwords: {text}");
+        assert!(store.connections[0].password.is_empty());
+        let mut c = store.connections[0].clone();
+        c.fill_secrets().unwrap();
+        assert_eq!((c.password.as_str(), c.ssh.password.as_str()), ("db-secret", "ssh-secret"));
+
+        store.duplicate(0).unwrap();
+        let mut copy = store.connections[1].clone();
+        copy.fill_secrets().unwrap();
+        assert_eq!(copy.password, "db-secret");
+
+        // clearing the password in the form removes it; an unread one is kept
+        c.password.clear();
+        store.upsert(c.clone(), false).unwrap();
+        assert_eq!(secrets::get(&secrets::db_account(&c.id)).unwrap().as_deref(), Some("db-secret"));
+        store.upsert(c.clone(), true).unwrap();
+        assert_eq!(secrets::get(&secrets::db_account(&c.id)).unwrap(), None);
+        // switching to "ask every time" forgets it too
+        let mut copy2 = copy.clone();
+        copy2.password_mode = PasswordMode::AskEveryTime;
+        store.upsert(copy2, false).unwrap();
+        assert_eq!(secrets::get(&secrets::db_account(&copy.id)).unwrap(), None);
+
+        store.remove(1).unwrap();
+        store.remove(0).unwrap();
+        for id in [&c.id, &copy.id] {
+            assert_eq!(secrets::get(&secrets::ssh_account(id)).unwrap(), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_url() {

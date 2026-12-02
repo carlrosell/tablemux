@@ -75,11 +75,11 @@ Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
 ## Where your data lives
 
 Connections and preferences are stored only on your Mac, in
-`~/Library/Application Support/TableMux/`. Saved passwords go in
-`connections.json` in that folder, readable only by your user account (mode `600`),
-not in the macOS Keychain. That includes an SSH password or key passphrase if you
-enter one; leave it empty to use your SSH agent instead. Choose **Ask every time** in a connection's password
-setting if you'd rather not store one.
+`~/Library/Application Support/TableMux/`. Saved passwords, including SSH passwords
+and key passphrases, go in your macOS Keychain as items named **TableMux:** followed
+by the connection name. Choose **Ask every time** in a connection's password setting
+if you'd rather not save one. Versions before 0.4 kept passwords in
+`connections.json`; TableMux moves them to the Keychain the first time it starts.
 
 ## Build from source
 

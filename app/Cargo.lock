@@ -3081,6 +3081,7 @@ dependencies = [
  "png 0.17.16",
  "postgres",
  "postgres-native-tls",
+ "security-framework",
  "serde",
  "serde_json",
  "winit",

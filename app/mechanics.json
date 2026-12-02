@@ -25,6 +25,7 @@
     {"name": "connection tags", "group": "connections", "value": "local, development, testing, staging, production"},
     {"name": "SSL modes", "group": "connections", "value": "disable, preferred, required"},
     {"name": "default port", "group": "connections", "value": 5432},
+    {"name": "saved passwords", "group": "connections", "value": "macOS Keychain, service TableMux"},
     {"name": "SSH tunnel program", "group": "connections", "value": "/usr/bin/ssh"},
     {"name": "SSH tunnel ready timeout", "group": "connections", "value": 25, "unit": "s"},
     {"name": "unknown SSH host keys", "group": "connections", "value": "accept-new"}
