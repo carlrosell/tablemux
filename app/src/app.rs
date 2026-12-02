@@ -104,7 +104,8 @@ struct TableTab {
     committing: bool,
     paging_open: bool,
     paging_text: (String, String),
-    details_row: Option<usize>,
+    /// Rows the details panel buffer was filled from.
+    details_rows: Vec<usize>,
     details_buf: Vec<String>,
 }
 
@@ -1046,7 +1047,8 @@ impl Workspace {
                                 t.deleted.clear();
                                 t.new_rows.clear();
                                 t.grid.reset();
-                                t.details_row = None;
+                                t.details_rows.clear();
+                                apply_test_selection(t);
                             }
                             Err(e) => t.error = Some(e),
                         }
@@ -1450,6 +1452,8 @@ impl Workspace {
                 self.active = Some((a + 1) % self.tabs.len());
             }
         }
+        // Esc closes a dialog first; only without one does it shrink a row selection.
+        let esc_for_grid = self.dialog.is_none() && ctx.input(|i| i.key_pressed(Key::Escape));
         if self.dialog.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.dialog = None;
         }
@@ -1459,11 +1463,22 @@ impl Workspace {
             if let Some(a) = self.active {
                 let id = self.tabs[a].id;
                 let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+                let select_all = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::A)));
                 match &mut self.tabs[a].kind {
                     TabKind::Table(t) if t.view == TableView::Data => {
                         let n = t.row_count();
                         let nc = t.result.columns.len();
                         grid_nav(ctx, &mut t.grid, n, nc);
+                        if select_all {
+                            t.grid.select_all(n);
+                        }
+                        if esc_for_grid {
+                            t.grid.collapse();
+                        }
+                        let multi = t.grid.multi();
+                        if copy && multi {
+                            acts.push(Act::Copy(t.rows_tsv(&t.grid.selected_rows(n))));
+                        }
                         if let (Some(r), Some(c)) = (t.grid.row, t.grid.col) {
                             if ctx.input(|i| i.key_pressed(Key::Enter)) && t.kind.editable() && r < n {
                                 let txt = match t.cell(r, c).0 {
@@ -1472,13 +1487,14 @@ impl Workspace {
                                 };
                                 t.grid.start_edit(r, c, txt);
                             }
-                            if copy {
+                            if copy && !multi {
                                 acts.push(Act::Copy(cell_text(&t.cell(r, c).0)));
                             }
                         }
-                        if let Some(r) = t.grid.row {
-                            if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) && t.kind.editable() {
-                                t.toggle_delete(r);
+                        if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) && t.kind.editable() {
+                            let rows = t.grid.selected_rows(n);
+                            if !rows.is_empty() {
+                                t.toggle_delete_rows(&rows);
                             }
                         }
                         let _ = id;
@@ -1486,7 +1502,15 @@ impl Workspace {
                     TabKind::Query(q) => {
                         if let Some(res) = q.results.get(q.active_result) {
                             grid_nav(ctx, &mut q.grid, res.rows.len(), res.columns.len());
-                            if copy {
+                            if select_all {
+                                q.grid.select_all(res.rows.len());
+                            }
+                            if esc_for_grid {
+                                q.grid.collapse();
+                            }
+                            if copy && q.grid.multi() {
+                                acts.push(Act::Copy(result_rows_tsv(res, &q.grid.selected_rows(res.rows.len()))));
+                            } else if copy {
                                 if let (Some(r), Some(c)) = (q.grid.row, q.grid.col) {
                                     let v = res.rows.get(r).and_then(|row| row.get(c)).cloned().flatten();
                                     acts.push(Act::Copy(v.unwrap_or_else(|| "NULL".into())));
@@ -1931,8 +1955,12 @@ impl Workspace {
             .show(ctx, |ui| {
                 let full = ui.max_rect().expand2(egui::vec2(14.0, 14.0));
                 ui.painter().vline(full.left() + 0.5, full.y_range(), Stroke::new(1.0_f32, theme.grid_line_soft));
+                let title = match self.active.map(|a| &self.tabs[a].kind) {
+                    Some(TabKind::Table(t)) if t.grid.multi() => format!("{} rows selected", group(t.grid.selected_rows(t.row_count()).len() as i64)),
+                    _ => "Row details".to_string(),
+                };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Row details").size(14.0).strong().color(theme.text));
+                    ui.label(RichText::new(title).size(14.0).strong().color(theme.text));
                 });
                 ui.add_space(8.0);
                 search_field(ui, theme, &mut self.details_search, "Find a field", f32::INFINITY);
@@ -1955,16 +1983,24 @@ impl Workspace {
                 };
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match &mut self.tabs[a].kind {
                     TabKind::Table(t) => {
-                        let Some(r) = t.grid.row.filter(|r| *r < t.row_count()) else {
+                        // One row or several: with several, each field shows the shared value
+                        // (or "Multiple values") and an edit goes to every selected row.
+                        let rows = t.grid.selected_rows(t.row_count());
+                        if rows.is_empty() {
                             empty(ui);
                             return;
-                        };
-                        let nc = t.result.columns.len();
-                        if t.details_row != Some(r) || t.details_buf.len() != nc {
-                            t.details_buf = (0..nc).map(|c| cell_text_raw(&t.cell(r, c).0)).collect();
-                            t.details_row = Some(r);
                         }
-                        let editable = t.kind.editable() && !t.deleted.contains(&r);
+                        let nc = t.result.columns.len();
+                        let common = |t: &TableTab, c: usize| -> Option<Cell> {
+                            let first = t.cell(rows[0], c).0;
+                            rows[1..].iter().all(|&r| t.cell(r, c).0 == first).then_some(first)
+                        };
+                        if t.details_rows != rows || t.details_buf.len() != nc {
+                            t.details_buf = (0..nc).map(|c| common(t, c).map(|v| cell_text_raw(&v)).unwrap_or_default()).collect();
+                            t.details_rows = rows.clone();
+                        }
+                        let live: Vec<usize> = rows.iter().copied().filter(|r| !t.deleted.contains(r)).collect();
+                        let editable = t.kind.editable() && !live.is_empty();
                         for c in 0..nc {
                             let name = t.result.columns[c].clone();
                             if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
@@ -1972,7 +2008,8 @@ impl Workspace {
                             }
                             let ty = crate::grid::short_type(t.meta.type_of(&name));
                             let is_pk = t.meta.columns.iter().any(|m| m.name == name && m.primary);
-                            let (value, mark) = t.cell(r, c);
+                            let value = common(t, c);
+                            let modified = rows.iter().any(|&r| t.cell(r, c).1 == Mark::Modified);
                             ui.horizontal(|ui| {
                                 if is_pk {
                                     let (kr, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), Sense::hover());
@@ -1981,15 +2018,16 @@ impl Workspace {
                                 ui.label(RichText::new(&name).size(12.0).strong().color(theme.text));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(RichText::new(ty).monospace().size(10.5).color(theme.faint));
-                                    if mark == Mark::Modified {
+                                    if modified {
                                         let (dr, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
                                         ui.painter().circle_filled(dr.center(), 3.0, theme.warning);
                                     }
                                 });
                             });
                             let hint = match value {
-                                Cell::Null => "NULL",
-                                Cell::Default => "DEFAULT",
+                                None => "Multiple values",
+                                Some(Cell::Null) => "NULL",
+                                Some(Cell::Default) => "DEFAULT",
                                 _ => "",
                             };
                             let multiline = t.details_buf[c].contains('\n') || t.details_buf[c].len() > 48;
@@ -2005,12 +2043,13 @@ impl Workspace {
                             let resp = ui.add(te);
                             if resp.changed() {
                                 let v = t.details_buf[c].clone();
-                                t.set_value(r, c, Some(v));
+                                t.set_values(&live, c, Some(v));
                             }
                             if editable && hint != "NULL" {
                                 resp.context_menu(|ui| {
-                                    if ui.button("Set NULL").clicked() {
-                                        t.set_value(r, c, None);
+                                    let label = if live.len() > 1 { format!("Set NULL in {} rows", live.len()) } else { "Set NULL".to_string() };
+                                    if ui.button(label).clicked() {
+                                        t.set_values(&live, c, None);
                                         t.details_buf[c].clear();
                                         ui.close_menu();
                                     }
@@ -2410,25 +2449,65 @@ fn grid_nav(ctx: &egui::Context, g: &mut GridState, rows: usize, cols: usize) {
         return;
     }
     ctx.input(|i| {
-        if i.key_pressed(Key::ArrowDown) {
-            let r = g.row.map(|r| (r + 1).min(rows - 1)).unwrap_or(0);
-            g.row = Some(r);
+        // ⇧ with ↑/↓ grows the selection instead of moving it.
+        let go = |g: &mut GridState, r: usize| {
+            if i.modifiers.shift {
+                g.extend_to(r);
+            } else {
+                g.select_one(r);
+            }
             g.scroll_to = Some(r);
+        };
+        if i.key_pressed(Key::ArrowDown) {
+            go(g, g.row.map(|r| (r + 1).min(rows - 1)).unwrap_or(0));
         }
         if i.key_pressed(Key::ArrowUp) {
-            let r = g.row.map(|r| r.saturating_sub(1)).unwrap_or(0);
-            g.row = Some(r);
-            g.scroll_to = Some(r);
+            go(g, g.row.map(|r| r.saturating_sub(1)).unwrap_or(0));
         }
         if cols > 0 && i.key_pressed(Key::ArrowRight) {
             g.col = Some(g.col.map(|c| (c + 1).min(cols - 1)).unwrap_or(0));
-            g.row.get_or_insert(0);
+            if g.row.is_none() {
+                g.select_one(0);
+            }
         }
         if cols > 0 && i.key_pressed(Key::ArrowLeft) {
             g.col = Some(g.col.map(|c| c.saturating_sub(1)).unwrap_or(0));
-            g.row.get_or_insert(0);
+            if g.row.is_none() {
+                g.select_one(0);
+            }
         }
     });
+}
+
+/// Testing aid: TABLEMUX_TEST_SELECT=<first>-<last> selects those rows (0-based) when a
+/// table loads; TABLEMUX_TEST_BULK=<column>=<value> then sets that column in all of them.
+fn apply_test_selection(t: &mut TableTab) {
+    let Ok(spec) = std::env::var("TABLEMUX_TEST_SELECT") else { return };
+    let Some((a, b)) = spec.split_once('-').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))) else {
+        return;
+    };
+    let n = t.row_count();
+    if n == 0 {
+        return;
+    }
+    t.grid.select_one(a.min(n - 1));
+    t.grid.extend_to(b.min(n - 1));
+    if let Some((col, v)) = std::env::var("TABLEMUX_TEST_BULK").ok().as_deref().and_then(|s| s.split_once('=')) {
+        if let Some(c) = t.result.columns.iter().position(|x| x == col) {
+            let rows = t.grid.selected_rows(n);
+            t.set_values(&rows, c, Some(v.to_string()));
+            t.grid.col = Some(c);
+        }
+    }
+}
+
+/// Query result rows as tab-separated lines, for the clipboard.
+fn result_rows_tsv(res: &QueryResult, rows: &[usize]) -> String {
+    rows.iter()
+        .filter_map(|&r| res.rows.get(r))
+        .map(|row| row.iter().map(|v| v.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("\t"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn cell_text(c: &Cell) -> String {
@@ -2486,7 +2565,7 @@ impl TableTab {
             committing: false,
             paging_open: false,
             paging_text: (limit.to_string(), "0".into()),
-            details_row: None,
+            details_rows: Vec::new(),
             details_buf: Vec::new(),
         }
     }
@@ -2533,32 +2612,78 @@ impl TableTab {
         } else if let Some(row) = self.new_rows.get_mut(r - n) {
             row[c] = v.map(Cell::Text).unwrap_or(Cell::Null);
         }
-        if self.details_row == Some(r) {
-            self.details_row = None;
+        if self.details_rows.contains(&r) {
+            self.details_rows.clear();
         }
     }
 
-    fn toggle_delete(&mut self, r: usize) {
+    /// Sets column `c` in each row that isn't marked for deletion.
+    fn set_values(&mut self, rows: &[usize], c: usize, v: Option<String>) {
+        for &r in rows {
+            if r < self.row_count() && !self.deleted.contains(&r) {
+                self.set_value(r, c, v.clone());
+            }
+        }
+    }
+
+    /// Marks the rows for deletion, or restores them when every one is already marked.
+    /// New, unsaved rows are simply removed.
+    fn toggle_delete_rows(&mut self, rows: &[usize]) {
         let n = self.result.rows.len();
-        if r < n {
-            if !self.deleted.remove(&r) {
+        let existing: Vec<usize> = rows.iter().copied().filter(|r| *r < n).collect();
+        let restore = !existing.is_empty() && existing.iter().all(|r| self.deleted.contains(r));
+        for r in existing {
+            if restore {
+                self.deleted.remove(&r);
+            } else {
                 self.deleted.insert(r);
             }
-        } else if r - n < self.new_rows.len() {
-            self.new_rows.remove(r - n);
-            self.grid.row = None;
         }
-        self.details_row = None;
+        let mut new: Vec<usize> = rows.iter().filter(|r| **r >= n && **r - n < self.new_rows.len()).map(|r| r - n).collect();
+        if !new.is_empty() {
+            new.sort_unstable();
+            for i in new.into_iter().rev() {
+                self.new_rows.remove(i);
+            }
+            // indexes after the removed rows moved up
+            self.grid.row = None;
+            self.grid.sel.clear();
+        }
+        self.details_rows.clear();
     }
 
     fn add_row(&mut self) {
         let nc = self.result.columns.len();
         self.new_rows.push(vec![Cell::Default; nc]);
         let r = self.row_count() - 1;
-        self.grid.row = Some(r);
+        self.grid.select_one(r);
         self.grid.col = Some(0);
         self.grid.scroll_to = Some(r);
-        self.details_row = None;
+        self.details_rows.clear();
+    }
+
+    /// Duplicates each row and selects the copies.
+    fn duplicate_rows(&mut self, rows: &[usize]) {
+        let start = self.row_count();
+        for &r in rows {
+            if r < start {
+                self.duplicate_row(r);
+            }
+        }
+        let end = self.row_count();
+        if end > start {
+            self.grid.select_one(start);
+            self.grid.extend_to(end - 1);
+            self.grid.scroll_to = Some(end - 1);
+        }
+    }
+
+    /// Rows as tab-separated lines, for the clipboard.
+    fn rows_tsv(&self, rows: &[usize]) -> String {
+        rows.iter()
+            .map(|&r| (0..self.result.columns.len()).map(|c| cell_text(&self.cell(r, c).0)).collect::<Vec<_>>().join("\t"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn duplicate_row(&mut self, r: usize) {
@@ -2577,7 +2702,7 @@ impl TableTab {
             .collect();
         self.new_rows.push(row);
         let nr = self.row_count() - 1;
-        self.grid.row = Some(nr);
+        self.grid.select_one(nr);
         self.grid.scroll_to = Some(nr);
     }
 
@@ -2756,45 +2881,17 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                             t.add_row();
                         }
                     });
-                    ui.add_enabled_ui(editable && t.grid.row.is_some(), |ui| {
-                        if button(ui, theme, Kind::Ghost, Some(Icon::Minus), "Row", None).on_hover_text("Delete the selected row  ⌫").clicked() {
-                            if let Some(r) = t.grid.row {
-                                t.toggle_delete(r);
-                            }
+                    let selected = t.grid.selected_rows(t.row_count());
+                    ui.add_enabled_ui(editable && !selected.is_empty(), |ui| {
+                        let tip = if selected.len() > 1 {
+                            format!("Delete the {} selected rows  ⌫", selected.len())
+                        } else {
+                            "Delete the selected row  ⌫".to_string()
+                        };
+                        if button(ui, theme, Kind::Ghost, Some(Icon::Minus), "Row", None).on_hover_text(tip).clicked() {
+                            t.toggle_delete_rows(&selected);
                         }
                     });
-                    let n = t.change_count();
-                    if n > 0 {
-                        vsep(ui, theme);
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(92.0, 24.0), Sense::hover());
-                        chip(
-                            ui.painter(),
-                            egui::pos2(r.left(), r.center().y),
-                            &format!("{n} change{}", if n == 1 { "" } else { "s" }),
-                            theme.warning,
-                            alpha(theme.warning, 34),
-                            11.5,
-                        );
-                        if button(ui, theme, Kind::Ghost, None, "Review", None).on_hover_text("See the SQL that will run").clicked() {
-                            match t.change_statements() {
-                                Ok(st) => acts.push(Act::Dialog(Dialog::Preview { sql: st.join(";\n") + ";" })),
-                                Err(e) => acts.push(Act::Toast(e, true)),
-                            }
-                        }
-                        if button(ui, theme, Kind::Ghost, None, "Discard", None).clicked() {
-                            t.edits.clear();
-                            t.deleted.clear();
-                            t.new_rows.clear();
-                            t.details_row = None;
-                            t.grid.row = None;
-                        }
-                        ui.add_enabled_ui(!t.committing, |ui| {
-                            let label = if t.committing { "Saving…" } else { "Commit" };
-                            if button(ui, theme, Kind::Primary, Some(Icon::Check), label, Some("⌘S")).clicked() {
-                                acts.push(Act::Commit(id));
-                            }
-                        });
-                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -2894,6 +2991,55 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
             });
         });
 
+    // Pending changes get their own bar above the bottom bar, so a long list of bulk
+    // changes never squeezes the paging controls.
+    let n = t.change_count();
+    if t.view == TableView::Data && n > 0 {
+        egui::TopBottomPanel::bottom(egui::Id::new(("changes", id)))
+            .exact_height(40.0)
+            .show_separator_line(false)
+            .frame(bar_frame(theme))
+            .show_inside(ui, |ui| {
+                bar_line_top(ui, theme);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let label = format!("{n} change{}", if n == 1 { "" } else { "s" });
+                    let w = ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(11.5), theme.warning).size().x + 24.0;
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), Sense::hover());
+                    chip(ui.painter(), egui::pos2(r.left(), r.center().y), &label, theme.warning, alpha(theme.warning, 34), 11.5);
+                    // Review + Discard + Commit need about 250 points on the right; in a
+                    // narrow window drop the hint text and the shortcut label first.
+                    let room = ui.available_width();
+                    if room > 360.0 {
+                        ui.label(RichText::new("Not saved yet").size(11.5).color(theme.faint));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add_enabled_ui(!t.committing, |ui| {
+                            let label = if t.committing { "Saving…" } else { "Commit" };
+                            let hint = if room > 280.0 { Some("⌘S") } else { None };
+                            if button(ui, theme, Kind::Primary, Some(Icon::Check), label, hint).on_hover_text("Save all changes  ⌘S").clicked() {
+                                acts.push(Act::Commit(id));
+                            }
+                        });
+                        if button(ui, theme, Kind::Ghost, None, "Discard", None).clicked() {
+                            t.edits.clear();
+                            t.deleted.clear();
+                            t.new_rows.clear();
+                            t.details_rows.clear();
+                            t.grid.reset();
+                        }
+                        if button(ui, theme, Kind::Ghost, None, "Review", None).on_hover_text("See the SQL that will run").clicked() {
+                            match t.change_statements() {
+                                Ok(st) => acts.push(Act::Dialog(Dialog::Preview { sql: st.join(";\n") + ";" })),
+                                Err(e) => acts.push(Act::Toast(e, true)),
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
     if t.view == TableView::Structure {
         egui::CentralPanel::default().frame(Frame::new().fill(theme.window_bg)).show_inside(ui, |ui| {
             draw_structure(ui, theme, t, id);
@@ -2960,21 +3106,32 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                     t.offset = 0;
                     acts.push(Act::LoadData(id));
                 }
-                GridEvent::Commit { row, col, value } => {
-                    if t.cell(row, col).0 != Cell::Text(value.clone()) {
-                        t.set_value(row, col, Some(value));
-                    }
+                GridEvent::Commit { rows, col, value } => {
+                    let rows: Vec<usize> = rows.into_iter().filter(|&r| t.cell(r, col).0 != Cell::Text(value.clone())).collect();
+                    t.set_values(&rows, col, Some(value));
                 }
-                GridEvent::SetNull { row, col } => t.set_value(row, col, None),
-                GridEvent::SetEmpty { row, col } => t.set_value(row, col, Some(String::new())),
-                GridEvent::DeleteRow(r) => t.toggle_delete(r),
-                GridEvent::DuplicateRow(r) => t.duplicate_row(r),
+                GridEvent::SetNull { row, col } => {
+                    let rows = t.grid.targets(row, t.row_count());
+                    t.set_values(&rows, col, None);
+                }
+                GridEvent::SetEmpty { row, col } => {
+                    let rows = t.grid.targets(row, t.row_count());
+                    t.set_values(&rows, col, Some(String::new()));
+                }
+                GridEvent::DeleteRow(r) => {
+                    let rows = t.grid.targets(r, t.row_count());
+                    t.toggle_delete_rows(&rows);
+                }
+                GridEvent::DuplicateRow(r) => {
+                    let rows = t.grid.targets(r, t.row_count());
+                    t.duplicate_rows(&rows);
+                }
                 GridEvent::CopyCell(r, c) => acts.push(Act::Copy(cell_text(&t.cell(r, c).0))),
-                GridEvent::CopyRow(r) => {
-                    let s: Vec<String> = (0..t.result.columns.len()).map(|c| cell_text(&t.cell(r, c).0)).collect();
-                    acts.push(Act::Copy(s.join("\t")));
+                GridEvent::CopyRow(r) => acts.push(Act::Copy(t.rows_tsv(&t.grid.targets(r, t.row_count())))),
+                GridEvent::CopyRowInsert(r) => {
+                    let rows = t.grid.targets(r, t.row_count());
+                    acts.push(Act::Copy(rows.iter().map(|&r| t.row_as_insert(r)).collect::<Vec<_>>().join("\n")));
                 }
-                GridEvent::CopyRowInsert(r) => acts.push(Act::Copy(t.row_as_insert(r))),
                 GridEvent::QuickFilter { col, value } => {
                     let name = t.result.columns[col].clone();
                     t.filters = vec![match value {
@@ -3321,9 +3478,9 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, a
                 for ev in events {
                     match ev {
                         GridEvent::CopyCell(r, c) => acts.push(Act::Copy(res.rows[r].get(c).cloned().flatten().unwrap_or_else(|| "NULL".into()))),
-                        GridEvent::CopyRow(r) | GridEvent::CopyRowInsert(r) => acts.push(Act::Copy(
-                            res.rows[r].iter().map(|v| v.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("\t"),
-                        )),
+                        GridEvent::CopyRow(r) | GridEvent::CopyRowInsert(r) => {
+                            acts.push(Act::Copy(result_rows_tsv(res, &q.grid.targets(r, res.rows.len()))))
+                        }
                         _ => {}
                     }
                 }
@@ -3410,7 +3567,7 @@ mod tests {
     fn builds_change_statements() {
         let mut t = tab();
         t.set_value(0, 1, Some("it's".into()));
-        t.toggle_delete(1);
+        t.toggle_delete_rows(&[1]);
         t.add_row();
         t.set_value(2, 1, Some("new".into()));
         t.duplicate_row(0);
@@ -3427,6 +3584,46 @@ mod tests {
         // setting a value back to the original removes the change
         t.set_value(0, 1, Some("a".into()));
         assert!(!t.edits.contains_key(&(0, 1)));
+    }
+
+    #[test]
+    fn bulk_changes_apply_to_every_selected_row() {
+        let mut t = tab();
+        t.result.rows.push(vec![Some("3".into()), Some("c".into())]);
+        t.grid.select_one(0);
+        t.grid.extend_to(2);
+        let rows = t.grid.selected_rows(t.row_count());
+        assert_eq!(rows, vec![0, 1, 2]);
+
+        // a deleted row in the selection is left alone by edits
+        t.toggle_delete_rows(&[1]);
+        t.set_values(&rows, 1, Some("x".into()));
+        assert_eq!(
+            t.change_statements().unwrap(),
+            vec![
+                "UPDATE \"public\".\"notes\" SET \"body\" = 'x' WHERE \"id\" = '1'",
+                "UPDATE \"public\".\"notes\" SET \"body\" = 'x' WHERE \"id\" = '3'",
+                "DELETE FROM \"public\".\"notes\" WHERE \"id\" = '2'",
+            ]
+        );
+
+        // deleting a partly deleted selection deletes all; again restores all
+        t.toggle_delete_rows(&rows);
+        assert_eq!(t.deleted.len(), 3);
+        t.toggle_delete_rows(&rows);
+        assert!(t.deleted.is_empty());
+    }
+
+    #[test]
+    fn bulk_delete_removes_new_rows_and_duplicates_select_copies() {
+        let mut t = tab();
+        t.duplicate_rows(&[0, 1]);
+        assert_eq!(t.new_rows.len(), 2);
+        assert_eq!(t.grid.selected_rows(t.row_count()), vec![2, 3]);
+        t.toggle_delete_rows(&[0, 2, 3]);
+        assert!(t.new_rows.is_empty());
+        assert!(t.deleted.contains(&0));
+        assert!(t.grid.selected_rows(t.row_count()).is_empty());
     }
 
     #[test]

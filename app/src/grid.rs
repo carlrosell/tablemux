@@ -3,6 +3,7 @@
 use crate::theme::{Theme};
 use eframe::egui::{self, Align, Align2, CornerRadius, FontId, Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit};
 use egui_extras::{Column, TableBuilder};
+use std::collections::BTreeSet;
 
 #[derive(Clone, PartialEq)]
 pub enum Cell {
@@ -27,11 +28,19 @@ pub struct GridCol {
     pub numeric: bool,
 }
 
+/// Selection: `row` is the focused row (the cursor) and `sel` the selected rows. `sel`
+/// only counts while it contains `row`; code that just moves `row` elsewhere therefore
+/// falls back to a single-row selection without having to clear `sel`.
 #[derive(Default)]
 pub struct GridState {
     pub row: Option<usize>,
     pub col: Option<usize>,
+    pub sel: BTreeSet<usize>,
+    anchor: Option<usize>,
     pub editing: Option<(usize, usize, String)>,
+    /// Text the edit started with, and the rows it will be written to.
+    edit_orig: String,
+    edit_rows: Vec<usize>,
     edit_focus_set: bool,
     pub scroll_to: Option<usize>,
 }
@@ -40,15 +49,116 @@ impl GridState {
     pub fn reset(&mut self) {
         *self = GridState::default();
     }
+    /// Starts editing a cell. With several rows selected (and `row` among them) the
+    /// committed value goes to this column in every selected row.
     pub fn start_edit(&mut self, row: usize, col: usize, text: String) {
+        self.edit_rows = if self.multi() && self.sel.contains(&row) { self.sel.iter().copied().collect() } else { vec![row] };
+        self.edit_orig = text.clone();
         self.editing = Some((row, col, text));
         self.edit_focus_set = false;
+    }
+
+    /// Plain click or arrow key: just this row.
+    pub fn select_one(&mut self, r: usize) {
+        self.row = Some(r);
+        self.anchor = Some(r);
+        self.sel.clear();
+        self.sel.insert(r);
+    }
+
+    /// ⌘-click: add the row to the selection, or take it out.
+    pub fn toggle_row(&mut self, r: usize) {
+        if let Some(cur) = self.row {
+            if !self.sel.contains(&cur) {
+                self.sel.clear();
+                self.sel.insert(cur);
+            }
+        }
+        if self.sel.insert(r) {
+            self.row = Some(r);
+        } else {
+            self.sel.remove(&r);
+            self.row = self.sel.range(..r).next_back().or_else(|| self.sel.iter().next()).copied();
+        }
+        self.anchor = self.row;
+    }
+
+    /// ⇧-click or ⇧-arrow: every row from the anchor to this one.
+    pub fn extend_to(&mut self, r: usize) {
+        let a = self.anchor.filter(|_| self.row.is_some_and(|cur| self.sel.contains(&cur))).or(self.row).unwrap_or(r);
+        self.sel = (a.min(r)..=a.max(r)).collect();
+        self.anchor = Some(a);
+        self.row = Some(r);
+    }
+
+    pub fn select_all(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let cur = self.row.unwrap_or(0).min(n - 1);
+        self.sel = (0..n).collect();
+        self.row = Some(cur);
+        self.anchor = Some(0);
+    }
+
+    /// Back to just the focused row.
+    pub fn collapse(&mut self) {
+        if let Some(r) = self.row {
+            self.select_one(r);
+        }
+    }
+
+    fn sel_active(&self) -> bool {
+        self.row.is_some_and(|r| self.sel.contains(&r))
+    }
+
+    pub fn is_selected(&self, r: usize) -> bool {
+        if self.sel_active() {
+            self.sel.contains(&r)
+        } else {
+            self.row == Some(r)
+        }
+    }
+
+    /// More than one row selected.
+    pub fn multi(&self) -> bool {
+        self.sel_active() && self.sel.len() > 1
+    }
+
+    /// Selected rows below `n`, in order.
+    pub fn selected_rows(&self, n: usize) -> Vec<usize> {
+        if self.sel_active() {
+            self.sel.iter().copied().filter(|r| *r < n).collect()
+        } else {
+            self.row.filter(|r| *r < n).into_iter().collect()
+        }
+    }
+
+    /// The rows an action on row `r` applies to: the whole selection when `r` is part of
+    /// a multi-row selection, otherwise just `r`.
+    pub fn targets(&self, r: usize, n: usize) -> Vec<usize> {
+        if self.multi() && self.sel.contains(&r) {
+            self.selected_rows(n)
+        } else {
+            vec![r]
+        }
+    }
+
+    fn click(&mut self, r: usize, m: egui::Modifiers) {
+        if m.shift {
+            self.extend_to(r);
+        } else if m.command {
+            self.toggle_row(r);
+        } else {
+            self.select_one(r);
+        }
     }
 }
 
 pub enum GridEvent {
     SortBy(usize),
-    Commit { row: usize, col: usize, value: String },
+    /// An edited value, for column `col` in each of `rows`.
+    Commit { rows: Vec<usize>, col: usize, value: String },
     SetNull { row: usize, col: usize },
     SetEmpty { row: usize, col: usize },
     DeleteRow(usize),
@@ -195,7 +305,7 @@ impl<'a> Grid<'a> {
                 .body(|body| {
                     body.rows(row_h, self.n_rows, |mut row| {
                         let r = row.index();
-                        let selected_row = state.row == Some(r);
+                        let selected_row = state.is_selected(r);
                         row.set_selected(selected_row);
                         if self.row_numbers {
                             let (_, resp) = row.col(|ui| {
@@ -217,7 +327,7 @@ impl<'a> Grid<'a> {
                                 );
                             });
                             if resp.clicked() {
-                                state.row = Some(r);
+                                state.click(r, resp.ctx.input(|i| i.modifiers));
                                 state.col = None;
                             }
                         }
@@ -249,6 +359,14 @@ impl<'a> Grid<'a> {
                                     );
                                 }
                                 let is_editing = matches!(&state.editing, Some((er, ec, _)) if *er == r && *ec == c);
+                                // Editing with several rows selected changes this column in all of them.
+                                let bulk_target = !is_editing
+                                    && matches!(&state.editing, Some((_, ec, _)) if *ec == c)
+                                    && state.edit_rows.len() > 1
+                                    && state.edit_rows.contains(&r);
+                                if bulk_target {
+                                    ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(3), Stroke::new(1.0_f32, theme.accent), StrokeKind::Inside);
+                                }
                                 if is_editing {
                                     if let Some((_, _, buf)) = &mut state.editing {
                                         ui.painter().rect_filled(rect, 0.0, theme.input_bg);
@@ -317,13 +435,24 @@ impl<'a> Grid<'a> {
                             });
                             if let Some(v) = commit {
                                 state.editing = None;
-                                events.push(GridEvent::Commit { row: r, col: c, value: v });
+                                // Leaving a cell unchanged is not an edit (and keeps NULLs as NULL).
+                                if v != state.edit_orig {
+                                    events.push(GridEvent::Commit { rows: std::mem::take(&mut state.edit_rows), col: c, value: v });
+                                }
                             }
                             if cancel {
                                 state.editing = None;
                             }
-                            if resp.clicked() || resp.secondary_clicked() {
-                                state.row = Some(r);
+                            if resp.clicked() {
+                                state.click(r, resp.ctx.input(|i| i.modifiers));
+                                state.col = Some(c);
+                            } else if resp.secondary_clicked() {
+                                // Right-clicking inside the selection keeps it, so the menu acts on all of it.
+                                if state.multi() && state.is_selected(r) {
+                                    state.row = Some(r);
+                                } else {
+                                    state.select_one(r);
+                                }
                                 state.col = Some(c);
                             }
                             if resp.double_clicked() && editable && mark != Mark::Deleted {
@@ -333,17 +462,19 @@ impl<'a> Grid<'a> {
                                 };
                                 state.start_edit(r, c, t);
                             }
+                            let n_sel = if state.multi() && state.is_selected(r) { state.sel.len() } else { 1 };
+                            let rows_label = |one: &str, many: &str| if n_sel > 1 { many.replace('#', &n_sel.to_string()) } else { one.to_string() };
                             resp.context_menu(|ui| {
                                 ui.set_min_width(210.0);
                                 if ui.button("Copy cell value").clicked() {
                                     events.push(GridEvent::CopyCell(r, c));
                                     ui.close_menu();
                                 }
-                                if ui.button("Copy row").clicked() {
+                                if ui.button(rows_label("Copy row", "Copy # rows")).clicked() {
                                     events.push(GridEvent::CopyRow(r));
                                     ui.close_menu();
                                 }
-                                if ui.button("Copy row as INSERT").clicked() {
+                                if ui.button(rows_label("Copy row as INSERT", "Copy # rows as INSERT")).clicked() {
                                     events.push(GridEvent::CopyRowInsert(r));
                                     ui.close_menu();
                                 }
@@ -353,7 +484,8 @@ impl<'a> Grid<'a> {
                                 }
                                 if editable {
                                     ui.separator();
-                                    if ui.button("Edit cell").clicked() {
+                                    let edit_label = if n_sel > 1 { format!("Edit cell in {n_sel} rows") } else { "Edit cell".to_string() };
+                                    if ui.button(edit_label).clicked() {
                                         let t = match &value {
                                             Cell::Text(s) => s.clone(),
                                             _ => String::new(),
@@ -361,20 +493,20 @@ impl<'a> Grid<'a> {
                                         state.start_edit(r, c, t);
                                         ui.close_menu();
                                     }
-                                    if ui.button("Set NULL").clicked() {
+                                    if ui.button(rows_label("Set NULL", "Set NULL in # rows")).clicked() {
                                         events.push(GridEvent::SetNull { row: r, col: c });
                                         ui.close_menu();
                                     }
-                                    if ui.button("Set empty").clicked() {
+                                    if ui.button(rows_label("Set empty", "Set empty in # rows")).clicked() {
                                         events.push(GridEvent::SetEmpty { row: r, col: c });
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    if ui.button("Duplicate row").clicked() {
+                                    if ui.button(rows_label("Duplicate row", "Duplicate # rows")).clicked() {
                                         events.push(GridEvent::DuplicateRow(r));
                                         ui.close_menu();
                                     }
-                                    if ui.button(RichText::new("Delete row").color(theme.error)).clicked() {
+                                    if ui.button(RichText::new(rows_label("Delete row", "Delete # rows")).color(theme.error)).clicked() {
                                         events.push(GridEvent::DeleteRow(r));
                                         ui.close_menu();
                                     }
@@ -463,4 +595,55 @@ pub fn short_type(t: &str) -> String {
         }
     }
     t.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd() -> egui::Modifiers {
+        egui::Modifiers { command: true, mac_cmd: true, ..Default::default() }
+    }
+
+    #[test]
+    fn click_modifiers_build_the_selection() {
+        let mut g = GridState::default();
+        g.click(2, egui::Modifiers::NONE);
+        g.click(5, egui::Modifiers::SHIFT);
+        assert_eq!(g.selected_rows(100), vec![2, 3, 4, 5]);
+        g.click(9, cmd());
+        assert_eq!(g.selected_rows(100), vec![2, 3, 4, 5, 9]);
+        // ⇧ after ⌘ ranges from the ⌘-clicked row
+        g.click(7, egui::Modifiers::SHIFT);
+        assert_eq!(g.selected_rows(100), vec![7, 8, 9]);
+        // ⌘-clicking the focused row takes it out and moves focus to a neighbour
+        g.click(7, cmd());
+        assert_eq!(g.selected_rows(100), vec![8, 9]);
+        assert!(g.multi());
+        g.collapse();
+        assert_eq!(g.selected_rows(100), vec![g.row.unwrap()]);
+    }
+
+    #[test]
+    fn moving_the_cursor_directly_falls_back_to_one_row() {
+        let mut g = GridState::default();
+        g.select_all(4);
+        assert!(g.multi());
+        g.row = None;
+        assert!(g.selected_rows(4).is_empty());
+        g.row = Some(10);
+        assert_eq!(g.selected_rows(20), vec![10]);
+        assert!(!g.multi());
+    }
+
+    #[test]
+    fn an_edit_started_in_a_selection_targets_every_selected_row() {
+        let mut g = GridState::default();
+        g.select_all(3);
+        g.start_edit(1, 0, "a".into());
+        assert_eq!(g.edit_rows, vec![0, 1, 2]);
+        g.select_one(1);
+        g.start_edit(1, 0, "a".into());
+        assert_eq!(g.edit_rows, vec![1]);
+    }
 }

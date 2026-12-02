@@ -26,6 +26,12 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | Several filters | AND by default, OR optional |
 | Editing | changes are held (yellow), new rows green, deleted rows red, then saved together with ⌘S in one transaction; Discard drops them |
 | Rows are found by | primary key; without one, edits and deletes are refused |
+| Selecting rows | click = one row, ⌘-click = add or remove a row, ⇧-click / ⇧↑↓ = range from the last clicked row, ⌘A = every row on the page, Esc = back to the focused row |
+| Bulk editing | with several rows selected, an edit started in one of them (Enter, or right-click → Edit cell) is written to that column in every selected row; leaving the value unchanged is not an edit |
+| Bulk actions | the right-click menu, ⌫ and the − Row button act on the whole selection: Set NULL, Set empty, Duplicate (copies are selected), Delete (restores when every selected row is already marked) |
+| Row details with several rows | each field shows the shared value or "Multiple values"; typing writes to every selected row that isn't marked for deletion |
+| Copy | ⌘C copies the focused cell, or every selected row as tab-separated lines |
+| Pending changes | shown in their own bar above the bottom bar, with Review, Discard and Commit |
 
 ## Structure
 Columns (name, type, nullable, default, primary key, foreign key, comment), indexes,

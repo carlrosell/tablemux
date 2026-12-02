@@ -25,6 +25,9 @@ ships as a single ~3.5 MB download.
 - **Browse and edit data:** page through tables and views, sort, and filter with
   operators from `=` and `IN` to `ILIKE`, `BETWEEN` and raw SQL. Edits, new rows and
   deletes are held until you save them together with ⌘S in one transaction.
+- **Multi-select and bulk editing:** select rows with ⌘-click, ⇧-click, ⇧↑↓ or ⌘A,
+  then edit one cell or a field in Row details to change that column in every
+  selected row. Set NULL, Duplicate, Delete and Copy work on the whole selection.
 - **Table structure:** columns, types, defaults, primary and foreign keys, indexes,
   constraints and triggers.
 - **SQL editor:** syntax highlighting, run the current statement or the whole script,
@@ -52,6 +55,12 @@ Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
 | ⌘↵ | Run current statement or selection |
 | ⌘⇧↵ | Run all statements |
 | ⌘S | Save pending changes |
+| ⌘-click / ⇧-click | Add a row to the selection / select a range |
+| ⇧↑ / ⇧↓ | Grow the selection |
+| ⌘A | Select every row on the page |
+| ↩ | Edit the focused cell (in every selected row) |
+| ⌫ | Delete the selected rows |
+| ⌘C | Copy the cell, or the selected rows |
 | ⌘R | Refresh |
 | ⌘F | Show or hide filters |
 | ⌘K | Switch database |
