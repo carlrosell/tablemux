@@ -303,7 +303,7 @@ pub fn build_where(filters: &[Filter], columns: &[String], use_or: bool) -> Stri
 
 // ---------------------------------------------------------------- syntax colouring
 
-const KEYWORDS: &[&str] = &[
+pub const KEYWORDS: &[&str] = &[
     "ADD", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC", "BEGIN", "BETWEEN", "BY",
     "CASCADE", "CASE", "CAST", "CHECK", "COLUMN", "COMMIT", "CONSTRAINT", "CREATE", "CROSS",
     "DATABASE", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DO", "DROP", "ELSE", "END", "EXCEPT",
@@ -317,7 +317,7 @@ const KEYWORDS: &[&str] = &[
     "WINDOW", "WITH",
 ];
 
-const FUNCTIONS: &[&str] = &[
+pub const FUNCTIONS: &[&str] = &[
     "AVG", "COALESCE", "COUNT", "MAX", "MIN", "NOW", "NULLIF", "SUM", "LOWER", "UPPER", "LENGTH",
     "ROUND", "STRING_AGG", "ARRAY_AGG", "JSON_AGG", "JSONB_AGG", "TO_CHAR", "DATE_TRUNC",
     "EXTRACT", "ROW_NUMBER", "RANK", "SUBSTRING", "TRIM", "CONCAT", "GREATEST", "LEAST",
@@ -386,6 +386,11 @@ pub fn highlight(src: &str, font: FontId, c: &SqlColors) -> LayoutJob {
         job.append(&src[start..i], 0.0, fmt(color));
     }
     job
+}
+
+/// A word the SQL colouring treats as a keyword (case-insensitive).
+pub fn is_keyword(w: &str) -> bool {
+    KEYWORDS.binary_search(&w.to_ascii_uppercase().as_str()).is_ok()
 }
 
 #[cfg(test)]

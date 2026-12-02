@@ -1,4 +1,5 @@
 mod app;
+mod complete;
 mod db;
 mod grid;
 mod icon;

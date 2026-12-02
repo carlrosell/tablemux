@@ -10,6 +10,8 @@
     {"name": "save changes", "group": "controls", "value": "cmd+S"},
     {"name": "run current statement", "group": "controls", "value": "cmd+Return"},
     {"name": "run all statements", "group": "controls", "value": "cmd+shift+Return"},
+    {"name": "show autocomplete", "group": "controls", "value": "ctrl+Space"},
+    {"name": "autocomplete max suggestions", "group": "editor", "value": 60},
     {"name": "show table data", "group": "controls", "value": "ctrl+cmd+["},
     {"name": "show table structure", "group": "controls", "value": "ctrl+cmd+]"},
     {"name": "add row to selection", "group": "controls", "value": "cmd+click"},

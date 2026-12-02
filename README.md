@@ -36,8 +36,9 @@ ships as a single ~3.5 MB download.
   its type, default, NOT NULL or comment, and right-click to drop it. Add indexes
   (unique, partial, any method, optionally CONCURRENTLY) and drop them. The SQL is
   shown before it runs.
-- **SQL editor:** syntax highlighting, run the current statement or the whole script,
-  and get one result tab per statement.
+- **SQL editor:** syntax highlighting, autocomplete for tables, columns (also through
+  aliases such as `c.`), schemas, functions and keywords, run the current statement or
+  the whole script, and get one result tab per statement.
 - **Extras:** row detail panel, query history, statement console, CSV export to your Downloads folder,
   quick open (⌘P), and dark and light themes.
 
@@ -70,6 +71,7 @@ and earlier need updating by hand once.
 | ⌘T | New SQL query |
 | ⌘↵ | Run current statement or selection |
 | ⌘⇧↵ | Run all statements |
+| ⌃Space | Show autocomplete; ↑↓ to choose, Tab or ↩ to insert, Esc to close |
 | ⌘S | Save pending changes |
 | ⌘-click / ⇧-click | Add a row to the selection / select a range |
 | ⇧↑ / ⇧↓ | Grow the selection |

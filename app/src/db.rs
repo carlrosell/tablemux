@@ -110,6 +110,8 @@ pub enum Req {
     Batch { tab: u64, statements: Vec<String> },
     FunctionDef { tab: u64, oid: String },
     Databases,
+    /// Names for the SQL editor's autocomplete; `schema` is the current schema.
+    Catalog { schema: String },
 }
 
 pub enum Resp {
@@ -123,6 +125,7 @@ pub enum Resp {
     Batch { tab: u64, result: Result<(), String> },
     FunctionDef { tab: u64, result: Result<String, String> },
     Databases(Result<Vec<String>, String>),
+    Catalog(Result<crate::complete::Catalog, String>),
     /// Every statement sent to the server, for the console.
     Log { sql: String, ms: u128, ok: bool },
 }
@@ -470,6 +473,7 @@ impl Worker {
                 });
                 Resp::Items { schema, items }
             }
+            Req::Catalog { schema } => Resp::Catalog(self.catalog(schema)),
             Req::Data { tab, req } => Resp::Data { tab, result: self.data(req) },
             Req::Structure { tab, schema, table } => Resp::Structure { tab, result: self.structure(&schema, &table) },
             Req::Run { tab, statements } => {
@@ -598,6 +602,48 @@ impl Worker {
             }
         }
         Ok((result, meta, total, estimated))
+    }
+
+    /// Schemas, relations, columns and functions outside the system schemas. Capped so a
+    /// database with a huge catalog stays quick.
+    fn catalog(&mut self, schema: String) -> Result<crate::complete::Catalog, String> {
+        use crate::complete::{Catalog, Relation};
+        const USER: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'";
+        let rows = |r: QueryResult| -> Vec<Vec<String>> { r.rows.into_iter().map(|row| row.into_iter().map(|v| v.unwrap_or_default()).collect()).collect() };
+        let schemas = rows(self.one(&format!("SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE {USER} ORDER BY 1"))?);
+        let relations = rows(self.one(&format!(
+            "SELECT n.nspname, c.relname, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r','p','v','m','f') AND {USER} ORDER BY 1, 2 LIMIT 5000"
+        ))?);
+        let columns = rows(self.one(&format!(
+            "SELECT n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) \
+             FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f') AND {USER} ORDER BY 1, 2, a.attnum LIMIT 60000"
+        ))?);
+        let functions = rows(self.one(&format!(
+            "SELECT DISTINCT n.nspname, p.proname FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE {USER} ORDER BY 1, 2 LIMIT 5000"
+        ))?);
+        let mut cat = Catalog { schema, ..Default::default() };
+        cat.schemas = schemas.into_iter().filter_map(|r| r.into_iter().next()).collect();
+        cat.relations = relations
+            .into_iter()
+            .map(|r| Relation {
+                schema: r[0].clone(),
+                name: r[1].clone(),
+                kind: match r[2].as_str() {
+                    "v" => "view",
+                    "m" => "materialized view",
+                    "f" => "foreign table",
+                    _ => "table",
+                },
+            })
+            .collect();
+        for r in columns {
+            cat.columns.entry((r[0].clone(), r[1].clone())).or_default().push((r[2].clone(), r[3].clone()));
+        }
+        cat.functions = functions.into_iter().map(|r| (r[0].clone(), r[1].clone())).collect();
+        Ok(cat)
     }
 
     fn structure(&mut self, schema: &str, table: &str) -> Result<Structure, String> {

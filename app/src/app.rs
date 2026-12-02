@@ -1,5 +1,6 @@
 //! The window: connection list, connection form and the workspace.
 
+use crate::complete::{self, Catalog};
 use crate::db::{self, DataRequest, DbHandle, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
@@ -29,6 +30,9 @@ pub struct App {
     test_open: Option<(String, String, String)>,
     idle_frames: u64,
     updater: Updater,
+    /// Testing aid: keys still to press (TABLEMUX_TEST_KEYS), and when the last one was.
+    test_keys: std::collections::VecDeque<String>,
+    test_key_time: f64,
     frame: u64,
     shot_requested: bool,
 }
@@ -125,6 +129,19 @@ struct QueryTab {
     running: bool,
     grid: GridState,
     loading_def: bool,
+    /// The open autocomplete list.
+    ac: Option<Autocomplete>,
+    /// Testing aid: focus the editor and open the list as if Ctrl+Space was pressed.
+    test_force: bool,
+}
+
+struct Autocomplete {
+    comp: complete::Completion,
+    sel: usize,
+    /// Where the list was drawn last frame, so clicking it doesn't close it.
+    rect: egui::Rect,
+    /// Scroll the selected row into view (after ↑/↓).
+    scroll: bool,
 }
 
 enum TabKind {
@@ -189,6 +206,8 @@ struct Workspace {
     toast: Option<(String, bool, f64)>,
     details_search: String,
     leave: bool,
+    /// Names for the SQL editor's autocomplete.
+    catalog: Catalog,
 }
 
 enum Act {
@@ -254,7 +273,10 @@ impl App {
                 f.conn.ssl_root_cert = "~/certs/global-bundle.pem".into();
             }
         }
-        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0, shot_requested: false, idle_frames: 0, updater: Updater::new(&cc.egui_ctx) }
+        App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0, shot_requested: false, idle_frames: 0, updater: Updater::new(&cc.egui_ctx),
+            test_keys: std::env::var("TABLEMUX_TEST_KEYS").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(),
+            test_key_time: 0.0,
+        }
     }
 
     fn connect(&mut self, ctx: &egui::Context, mut conn: Connection) {
@@ -272,7 +294,7 @@ impl App {
         ctx.request_repaint();
         // wait for connecting and loading to finish (up to 20 s) so slow setups such
         // as SSH tunnels are captured in their final state
-        let busy = self.ws.as_ref().is_some_and(|w| w.status == Status::Connecting || w.db.pending > 0) || self.updater.busy();
+        let busy = self.ws.as_ref().is_some_and(|w| w.status == Status::Connecting || w.db.pending > 0) || self.updater.busy() || !self.test_keys.is_empty();
         // ...and then 40 quiet frames, so dialogs opened by the last response finish fading in
         self.idle_frames = if busy { 0 } else { self.idle_frames + 1 };
         let secs = ctx.input(|i| i.time);
@@ -315,6 +337,29 @@ fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String
 }
 
 impl eframe::App for App {
+    /// Testing aid: TABLEMUX_TEST_KEYS="ArrowDown,Tab,text:x" presses keys (or types text)
+    /// one every 0.3 s, starting 2 s after the workspace is ready.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let ready = self.ws.as_ref().is_some_and(|w| w.status == Status::Ready && !w.catalog.relations.is_empty());
+        let now = raw.time.unwrap_or(0.0);
+        if self.test_keys.is_empty() || !ready {
+            self.test_key_time = now;
+            return;
+        }
+        if now - self.test_key_time < if self.test_key_time == 0.0 { 2.0 } else { 0.3 } {
+            return;
+        }
+        self.test_key_time = now;
+        let Some(k) = self.test_keys.pop_front() else { return };
+        if let Some(t) = k.strip_prefix("text:") {
+            raw.events.push(egui::Event::Text(t.to_string()));
+        } else if let Some(key) = Key::from_name(&k) {
+            let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            raw.events.push(ev(true));
+            raw.events.push(ev(false));
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.screenshot(ctx);
@@ -1194,7 +1239,29 @@ impl Workspace {
             toast: None,
             details_search: String::new(),
             leave: false,
+            catalog: Catalog::default(),
         }
+    }
+
+    /// Testing aid: TABLEMUX_TEST_COMPLETE="SELECT c.| FROM customers c" opens a query tab
+    /// with that text, the cursor at "|" and the autocomplete list open.
+    fn test_completion(&mut self, ctx: &egui::Context) {
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Ok(v) = std::env::var("TABLEMUX_TEST_COMPLETE") else { return };
+        if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let at = v.find('|').unwrap_or(v.len());
+        let text = v.replace('|', "");
+        let id = self.new_query(text.clone());
+        let ci = text[..at].chars().count();
+        if let Some(Tab { kind: TabKind::Query(q), .. }) = self.tab_mut(id) {
+            q.cursor = (ci, ci);
+            q.test_force = true;
+        }
+        let mut st = egui::text_edit::TextEditState::default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(ci))));
+        st.store(ctx, egui::Id::new(("sql", id)));
     }
 
     fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
@@ -1235,8 +1302,7 @@ impl Workspace {
                         if self.schema.is_empty() || !self.schemas.contains(&self.schema) {
                             self.schema = pick;
                         }
-                        self.items_loading = true;
-                        self.db.send(Req::Items { schema: self.schema.clone() });
+                        self.refresh_items();
                     }
                     Err(e) => self.items_error = Some(e),
                 },
@@ -1362,6 +1428,13 @@ impl Workspace {
                         }
                     }
                 }
+                // Autocomplete just offers less without it, so a failure stays quiet.
+                Resp::Catalog(r) => {
+                    if let Ok(c) = r {
+                        self.catalog = c;
+                        self.test_completion(ctx);
+                    }
+                }
                 Resp::Databases(r) => {
                     if let Some(Dialog::Databases { list, .. }) = &mut self.dialog {
                         match r {
@@ -1383,6 +1456,7 @@ impl Workspace {
     fn refresh_items(&mut self) {
         self.items_loading = true;
         self.db.send(Req::Items { schema: self.schema.clone() });
+        self.db.send(Req::Catalog { schema: self.schema.clone() });
     }
 
     fn load_data(&mut self, id: u64) {
@@ -1434,6 +1508,8 @@ impl Workspace {
                 running: false,
                 grid: GridState::default(),
                 loading_def: false,
+                ac: None,
+                test_force: false,
             })),
         });
         self.active = Some(self.tabs.len() - 1);
@@ -1833,7 +1909,7 @@ impl Workspace {
                     let items = &self.items;
                     match &mut self.tabs[a].kind {
                         TabKind::Table(t) => draw_table_tab(ui, theme, t, id, items, &mut acts),
-                        TabKind::Query(q) => draw_query_tab(ui, theme, q, id, &mut acts),
+                        TabKind::Query(q) => draw_query_tab(ui, theme, q, id, &self.catalog, &mut acts),
                     }
                 }
             }
@@ -3972,7 +4048,110 @@ impl QueryTab {
     }
 }
 
-fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, acts: &mut Vec<Act>) {
+/// Opens, refreshes or closes the autocomplete list after the editor handled this frame's input.
+fn update_completion(ui: &egui::Ui, q: &mut QueryTab, catalog: &Catalog, out: &egui::text_edit::TextEditOutput, force: bool) {
+    let byte = |ci: usize| q.sql.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(q.sql.len());
+    // egui's focus record, not Response::has_focus, which is also false while the window is in the background
+    let has_focus = ui.memory(|m| m.has_focus(out.response.id));
+    let one_cursor = q.cursor.0 == q.cursor.1;
+    // typing a name character or "." opens the list; anything typed refreshes an open one
+    let typed = ui.input(|i| {
+        i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.')))
+    });
+    if has_focus && one_cursor && (force || (out.response.changed() && (typed || q.ac.is_some()))) {
+        let at = byte(q.cursor.0);
+        let rect = q.ac.as_ref().map(|a| a.rect).unwrap_or(egui::Rect::NOTHING);
+        q.ac = complete::complete(&q.sql, at, catalog, force).map(|comp| Autocomplete { comp, sel: 0, rect, scroll: true });
+        return;
+    }
+    if let Some(ac) = &q.ac {
+        // the cursor moved away (click, ←/→) or the editor lost focus other than by clicking the list
+        let pointer_on_list = ui.input(|i| i.pointer.interact_pos().is_some_and(|p| ac.rect.contains(p)));
+        if !one_cursor || byte(q.cursor.0) != ac.comp.end || (!has_focus && !pointer_on_list) {
+            q.ac = None;
+        }
+    }
+}
+
+/// The autocomplete list under the cursor; returns the row that was clicked.
+fn draw_completion(ui: &egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, out: &egui::text_edit::TextEditOutput) -> Option<usize> {
+    let ac = q.ac.as_mut()?;
+    let caret = out.galley.pos_from_ccursor(egui::text::CCursor::new(q.cursor.0));
+    let pos = out.galley_pos + caret.left_bottom().to_vec2() + egui::vec2(-6.0, 4.0);
+    let mut clicked = None;
+    let mono = egui::FontId::monospace(theme.sql_font);
+    let area = egui::Area::new(egui::Id::new(("autocomplete", id))).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ui.ctx(), |ui| {
+        Frame::new()
+            .fill(theme.elevated)
+            .stroke(Stroke::new(1.0_f32, theme.grid_line))
+            .corner_radius(8)
+            .inner_margin(Margin::same(4))
+            .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if theme.dark { 120 } else { 40 }) })
+            .show(ui, |ui| {
+                ui.set_width(380.0);
+                egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
+                    for (i, it) in ac.comp.items.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+                        let selected = i == ac.sel;
+                        if selected {
+                            ui.painter().rect_filled(r, CornerRadius::same(5), theme.accent_soft);
+                            if ac.scroll {
+                                ui.scroll_to_rect(r, None);
+                            }
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, CornerRadius::same(5), theme.hover);
+                        }
+                        let (tag, color) = match it.kind {
+                            complete::Kind::Column => ("col", theme.sql.ident),
+                            complete::Kind::Relation => ("tbl", theme.accent),
+                            complete::Kind::Schema => ("sch", theme.muted),
+                            complete::Kind::Function => ("fn", theme.sql.function),
+                            complete::Kind::Keyword => ("kw", theme.sql.keyword),
+                        };
+                        let p = ui.painter();
+                        p.text(egui::pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, tag, egui::FontId::monospace(9.5), color);
+                        let label = text_trunc(p, egui::pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, &it.label, mono.clone(), theme.text, 210.0);
+                        text_trunc(
+                            p,
+                            egui::pos2(r.right() - 8.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            &it.detail,
+                            egui::FontId::proportional(11.0),
+                            theme.faint,
+                            (r.right() - 16.0 - label.right()).max(0.0),
+                        );
+                        if resp.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(RichText::new("↑↓ choose  ·  Tab or ↩ insert  ·  Esc close").size(10.5).color(theme.faint));
+            });
+    });
+    ac.rect = area.response.rect;
+    ac.scroll = false;
+    clicked
+}
+
+/// Replaces the word being typed with suggestion `i` and puts the cursor after it.
+fn accept_completion(ctx: &egui::Context, edit_id: egui::Id, q: &mut QueryTab, i: usize) {
+    let Some(ac) = q.ac.take() else { return };
+    let Some(it) = ac.comp.items.get(i) else { return };
+    let (a, b) = (ac.comp.start, ac.comp.end);
+    if b > q.sql.len() || !q.sql.is_char_boundary(a) || !q.sql.is_char_boundary(b) {
+        return;
+    }
+    q.sql.replace_range(a..b, &it.insert);
+    let end = a + it.insert.len() - it.back;
+    let ci = q.sql[..end].chars().count();
+    let mut st = TextEdit::load_state(ctx, edit_id).unwrap_or_default();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(ci))));
+    st.store(ctx, edit_id);
+    q.cursor = (ci, ci);
+}
+
+fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, catalog: &Catalog, acts: &mut Vec<Act>) {
     egui::TopBottomPanel::top(egui::Id::new(("qtool", id)))
         .exact_height(44.0)
         .show_separator_line(false)
@@ -4141,8 +4320,43 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, a
                     job.wrap.max_width = f32::INFINITY;
                     ui.fonts(|f| f.layout_job(job))
                 };
+                let edit_id = egui::Id::new(("sql", id));
+                // Autocomplete keys go to the list while it's open, before the editor sees them.
+                let focused = ui.memory(|m| m.has_focus(edit_id));
+                let mut force = false;
+                let mut accept = None;
+                if q.test_force {
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                }
+                if focused {
+                    force = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) || std::mem::take(&mut q.test_force);
+                    if let Some(ac) = &mut q.ac {
+                        let n = ac.comp.items.len();
+                        let mut close = false;
+                        ui.input_mut(|i| {
+                            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                                ac.sel = (ac.sel + 1) % n;
+                                ac.scroll = true;
+                            }
+                            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                                ac.sel = (ac.sel + n - 1) % n;
+                                ac.scroll = true;
+                            }
+                            if i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter) {
+                                accept = Some(ac.sel);
+                            }
+                            close = i.consume_key(Modifiers::NONE, Key::Escape);
+                        });
+                        if close {
+                            q.ac = None;
+                        }
+                    }
+                }
+                if let Some(i) = accept {
+                    accept_completion(ui.ctx(), edit_id, q, i);
+                }
                 let out = TextEdit::multiline(&mut q.sql)
-                    .id(egui::Id::new(("sql", id)))
+                    .id(edit_id)
                     .font(font.clone())
                     .code_editor()
                     .frame(false)
@@ -4155,6 +4369,14 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, a
                     .show(ui);
                 if let Some(cr) = out.cursor_range {
                     q.cursor = (cr.primary.ccursor.index, cr.secondary.ccursor.index);
+                }
+                update_completion(ui, q, catalog, &out, force);
+                // while the autocomplete list is open, Esc closes it and the editor keeps focus
+                let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: q.ac.is_some() };
+                ui.memory_mut(|m| m.set_focus_lock_filter(edit_id, filter));
+                if let Some(i) = draw_completion(ui, theme, q, id, &out) {
+                    accept_completion(ui.ctx(), edit_id, q, i);
+                    ui.memory_mut(|m| m.request_focus(edit_id));
                 }
             });
         });

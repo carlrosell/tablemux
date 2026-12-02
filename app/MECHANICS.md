@@ -72,6 +72,14 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Show data / structure | ⌃⌘[ / ⌃⌘] |
 | Several statements | one result tab each, stop at the first error |
 | Statement splitting | `;` outside quotes, comments and $$ blocks |
+| Autocomplete opens | typing a name character or `.`; ⌃Space anywhere; never inside strings, comments or quoted names |
+| Autocomplete keys | ↑↓ choose, Tab or ↵ insert, Esc close (the editor keeps focus); clicking a row inserts it |
+| After `x.` | columns of table or alias `x`, else the relations and functions of schema `x` |
+| After FROM, JOIN, UPDATE, INTO, TABLE, TRUNCATE (or `,` in a FROM list) | relations: current schema first, then schemas, then `schema.table` |
+| Elsewhere | columns of the statement's tables, then relations, functions, keywords |
+| Matching | case-insensitive prefix; at most 60 suggestions |
+| Inserted text | names quoted when needed (`"Mixed Case"`); keywords and built-in functions in the case you typed; functions as `name()` with the cursor inside |
+| Catalog | schemas, relations (5,000), columns (60,000) and functions outside pg_catalog / information_schema, loaded with the item list |
 
 ## Updates
 | Rule | Value |
