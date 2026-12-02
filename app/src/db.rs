@@ -707,7 +707,7 @@ mod live_tests {
         assert!(missing.contains("Couldn't read the root certificate"), "{missing}");
         eprintln!("wrong name: {wrong_name}\nwrong CA: {wrong_ca}\nsystem: {system}");
     }
-    use crate::sql::{build_where, Filter, FilterOp};
+    use crate::sql::{build_where, column_statements, drop_column_statement, ColumnDef, Filter, FilterOp};
 
     fn wait(h: &DbHandle) -> Resp {
         loop {
@@ -770,6 +770,37 @@ mod live_tests {
         }
         h.send(Req::Structure { tab: 1, schema: "public".into(), table: "tc_test".into() });
         assert!(matches!(wait(&h), Resp::Structure { result: Ok(_), .. }));
+
+        // column changes from the structure editor
+        let t = crate::sql::qualified("public", "tc_test");
+        let add = ColumnDef { name: "label".into(), data_type: "varchar(20)".into(), not_null: true, default: "'x'".into(), comment: "shown".into() };
+        h.send(Req::Batch { tab: 1, statements: column_statements(&t, None, &add).unwrap() });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        // 'row 1' isn't a number, so the type change fails and the rename rolls back with it
+        let body = ColumnDef { name: "body".into(), data_type: "text".into(), ..Default::default() };
+        let body_n = ColumnDef { name: "body_n".into(), data_type: "integer".into(), ..Default::default() };
+        h.send(Req::Batch { tab: 1, statements: column_statements(&t, Some(&body), &body_n).unwrap() });
+        assert!(matches!(wait(&h), Resp::Batch { result: Err(_), .. }));
+        let n = ColumnDef { name: "n".into(), data_type: "integer".into(), ..Default::default() };
+        let amount = ColumnDef { name: "amount".into(), data_type: "numeric(12,2)".into(), not_null: true, default: "0".into(), ..Default::default() };
+        h.send(Req::Batch { tab: 1, statements: column_statements(&t, Some(&n), &amount).unwrap() });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        h.send(Req::Batch { tab: 1, statements: vec![drop_column_statement(&t, "body")] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        h.send(Req::Run {
+            tab: 2,
+            statements: vec!["SELECT string_agg(column_name || ' ' || data_type || ' ' || is_nullable || ' ' || coalesce(column_default, '-'), ', ' ORDER BY ordinal_position) \
+                FROM information_schema.columns WHERE table_name = 'tc_test'"
+                .into()],
+        });
+        match wait(&h) {
+            Resp::Run { results, error: None, .. } => assert_eq!(
+                results[0].rows[0][0].as_deref(),
+                Some("id integer NO nextval('tc_test_id_seq'::regclass), amount numeric NO 0, label character varying NO 'x'::character varying")
+            ),
+            _ => panic!("columns query failed"),
+        }
+
         h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_test".into()] });
         assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
     }

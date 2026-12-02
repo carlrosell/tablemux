@@ -49,8 +49,16 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 
 ## Structure
 Columns (name, type, nullable, default, primary key, foreign key, comment), indexes,
-constraints and triggers, read from pg_catalog / information_schema. Read-only in this
-version.
+constraints and triggers, read from pg_catalog / information_schema.
+
+| Rule | Value |
+|---|---|
+| Column editing | tables only: Add column, double-click (or right-click → Edit column…) to change, right-click → Drop column… |
+| Editable fields | name, type, default (an SQL expression), NOT NULL, comment |
+| Generated SQL | shown live in the dialog; order: RENAME, DROP DEFAULT (if the type and default both change), TYPE … USING col::type, SET/DROP DEFAULT, SET/DROP NOT NULL, COMMENT |
+| Transaction | all statements of one change run in one transaction; on error nothing changes and the dialog shows the error |
+| Pending data edits | must be committed or discarded first |
+| Indexes, constraints | read-only; change them with a SQL query |
 
 ## SQL editor
 | Rule | Value |

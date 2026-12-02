@@ -402,6 +402,90 @@ pub fn csv_field(v: Option<&str>) -> String {
     }
 }
 
+/// A table column as the structure editor sees it. `data_type` and `default` are
+/// SQL as written (`varchar(40)`, `now()`); an empty default means none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnDef {
+    pub name: String,
+    pub data_type: String,
+    pub not_null: bool,
+    pub default: String,
+    pub comment: String,
+}
+
+/// Types offered in the column editor; any other type can be typed in.
+pub const COMMON_TYPES: &[&str] = &[
+    "text", "varchar(255)", "integer", "bigint", "smallint", "numeric(12,2)", "boolean", "date", "timestamptz", "timestamp",
+    "uuid", "jsonb", "bytea", "double precision", "serial", "bigserial",
+];
+
+/// Statements that add `new` to `table` (a qualified name), or change the column
+/// `old` into `new`. Empty when nothing changed.
+pub fn column_statements(table: &str, old: Option<&ColumnDef>, new: &ColumnDef) -> Result<Vec<String>, String> {
+    let name = new.name.trim();
+    let ty = new.data_type.trim();
+    let default = new.default.trim();
+    let comment = new.comment.trim();
+    if name.is_empty() {
+        return Err("Give the column a name.".into());
+    }
+    if ty.is_empty() {
+        return Err("Give the column a type.".into());
+    }
+    let col = ident(name);
+    let alter = format!("ALTER TABLE {table}");
+    let comment_sql = |c: &str| {
+        let v = if c.is_empty() { "NULL".to_string() } else { literal(c) };
+        format!("COMMENT ON COLUMN {table}.{col} IS {v}")
+    };
+    let mut st = Vec::new();
+    let Some(old) = old else {
+        let mut s = format!("{alter} ADD COLUMN {col} {ty}");
+        if !default.is_empty() {
+            s += &format!(" DEFAULT {default}");
+        }
+        if new.not_null {
+            s += " NOT NULL";
+        }
+        st.push(s);
+        if !comment.is_empty() {
+            st.push(comment_sql(comment));
+        }
+        return Ok(st);
+    };
+    if old.name != name {
+        st.push(format!("{alter} RENAME COLUMN {} TO {col}", ident(&old.name)));
+    }
+    let type_changed = old.data_type.trim() != ty;
+    let default_changed = old.default.trim() != default;
+    // The old default may not convert to the new type, so it goes first.
+    if type_changed && default_changed && !old.default.trim().is_empty() {
+        st.push(format!("{alter} ALTER COLUMN {col} DROP DEFAULT"));
+    }
+    if type_changed {
+        st.push(format!("{alter} ALTER COLUMN {col} TYPE {ty} USING {col}::{ty}"));
+    }
+    if default_changed {
+        if !default.is_empty() {
+            st.push(format!("{alter} ALTER COLUMN {col} SET DEFAULT {default}"));
+        } else if !type_changed {
+            st.push(format!("{alter} ALTER COLUMN {col} DROP DEFAULT"));
+        }
+    }
+    if old.not_null != new.not_null {
+        let how = if new.not_null { "SET" } else { "DROP" };
+        st.push(format!("{alter} ALTER COLUMN {col} {how} NOT NULL"));
+    }
+    if old.comment.trim() != comment {
+        st.push(comment_sql(comment));
+    }
+    Ok(st)
+}
+
+pub fn drop_column_statement(table: &str, column: &str) -> String {
+    format!("ALTER TABLE {table} DROP COLUMN {}", ident(column))
+}
+
 #[allow(dead_code)]
 pub fn egui_unused(_: &egui::Context) {}
 
@@ -426,5 +510,31 @@ mod tests {
     fn builds_filters() {
         let f = vec![Filter { column: "name".into(), op: FilterOp::Contains, value: "o'k".into(), ..Default::default() }];
         assert_eq!(build_where(&f, &[], false), "\"name\"::text ILIKE '%o''k%'");
+    }
+
+    #[test]
+    fn builds_column_changes() {
+        let t = "\"public\".\"t\"";
+        let new = ColumnDef { name: "age".into(), data_type: "integer".into(), not_null: true, default: "0".into(), comment: "years".into() };
+        assert_eq!(
+            column_statements(t, None, &new).unwrap(),
+            vec![
+                "ALTER TABLE \"public\".\"t\" ADD COLUMN \"age\" integer DEFAULT 0 NOT NULL",
+                "COMMENT ON COLUMN \"public\".\"t\".\"age\" IS 'years'",
+            ]
+        );
+        assert!(column_statements(t, Some(&new), &new).unwrap().is_empty());
+        let changed = ColumnDef { name: "years".into(), data_type: "bigint".into(), not_null: false, default: String::new(), comment: String::new() };
+        assert_eq!(
+            column_statements(t, Some(&new), &changed).unwrap(),
+            vec![
+                "ALTER TABLE \"public\".\"t\" RENAME COLUMN \"age\" TO \"years\"",
+                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"years\" DROP DEFAULT",
+                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"years\" TYPE bigint USING \"years\"::bigint",
+                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"years\" DROP NOT NULL",
+                "COMMENT ON COLUMN \"public\".\"t\".\"years\" IS NULL",
+            ]
+        );
+        assert!(column_statements(t, None, &ColumnDef { name: " ".into(), ..new.clone() }).is_err());
     }
 }

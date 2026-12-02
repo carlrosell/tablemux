@@ -167,6 +167,10 @@ pub enum GridEvent {
     CopyRow(usize),
     CopyRowInsert(usize),
     QuickFilter { col: usize, value: Cell },
+    /// Double-click on a row of a read-only grid.
+    Activate(usize),
+    /// Entry `item` of `Grid::row_menu`, chosen for `row`.
+    RowMenu { row: usize, item: usize },
 }
 
 pub struct Grid<'a> {
@@ -176,6 +180,9 @@ pub struct Grid<'a> {
     pub editable: bool,
     pub row_numbers: bool,
     pub first_row_number: u64,
+    /// Replaces the usual right-click menu (after "Copy cell value"). Entries starting
+    /// with "!" are destructive and shown in red, without the "!".
+    pub row_menu: &'a [&'a str],
 }
 
 impl<'a> Grid<'a> {
@@ -455,6 +462,9 @@ impl<'a> Grid<'a> {
                                 }
                                 state.col = Some(c);
                             }
+                            if resp.double_clicked() && !editable {
+                                events.push(GridEvent::Activate(r));
+                            }
                             if resp.double_clicked() && editable && mark != Mark::Deleted {
                                 let t = match &value {
                                     Cell::Text(s) => s.clone(),
@@ -469,6 +479,20 @@ impl<'a> Grid<'a> {
                                 if ui.button("Copy cell value").clicked() {
                                     events.push(GridEvent::CopyCell(r, c));
                                     ui.close_menu();
+                                }
+                                if !self.row_menu.is_empty() {
+                                    ui.separator();
+                                    for (i, item) in self.row_menu.iter().enumerate() {
+                                        let text = match item.strip_prefix('!') {
+                                            Some(t) => RichText::new(t).color(theme.error),
+                                            None => RichText::new(*item),
+                                        };
+                                        if ui.button(text).clicked() {
+                                            events.push(GridEvent::RowMenu { row: r, item: i });
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    return;
                                 }
                                 if ui.button(rows_label("Copy row", "Copy # rows")).clicked() {
                                     events.push(GridEvent::CopyRow(r));

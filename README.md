@@ -32,7 +32,9 @@ ships as a single ~3.5 MB download.
   then edit one cell or a field in Row details to change that column in every
   selected row. Set NULL, Duplicate, Delete and Copy work on the whole selection.
 - **Table structure:** columns, types, defaults, primary and foreign keys, indexes,
-  constraints and triggers.
+  constraints and triggers. Add a column, double-click one to rename it or change
+  its type, default, NOT NULL or comment, and right-click to drop it. The SQL is
+  shown before it runs.
 - **SQL editor:** syntax highlighting, run the current statement or the whole script,
   and get one result tab per statement.
 - **Extras:** row detail panel, query history, statement console, CSV export to your Downloads folder,
@@ -134,5 +136,5 @@ the **Open Anyway** prompt on first launch.
 ## Limitations
 
 - Only Apple Silicon Macs get a prebuilt app.
-- Table structure is read-only.
+- Indexes and constraints can only be changed with a SQL query.
 - Rows can only be edited or deleted in tables with a primary key.

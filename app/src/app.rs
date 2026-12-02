@@ -3,7 +3,7 @@
 use crate::db::{self, DataRequest, DbHandle, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
-use crate::sql::{self, ident, literal, qualified, Filter, FilterOp};
+use crate::sql::{self, ident, literal, qualified, ColumnDef, Filter, FilterOp};
 use crate::theme::{
     self, alpha, button, chip, error_box, text_trunc, truncate, icon_button, icon_button_sized, icon_toggle, paint_icon, rgb, search_field,
     section_label, segmented, tag_color, text_on, Icon, Kind, Theme,
@@ -144,7 +144,10 @@ impl Tab {
 }
 
 enum Dialog {
-    Confirm { title: String, message: String, statements: Vec<String>, drop_item: Option<(String, String)> },
+    /// `tab` is the table tab the statements change, or 0.
+    Confirm { title: String, message: String, statements: Vec<String>, drop_item: Option<(String, String)>, tab: u64 },
+    /// Add a column (`orig` is None) or change one.
+    Column { tab: u64, schema: String, table: String, orig: Option<ColumnDef>, form: ColumnDef, error: Option<String>, running: bool },
     Preview { sql: String },
     Databases { list: Option<Vec<String>>, filter: String },
     OpenAnything { filter: String },
@@ -1167,15 +1170,20 @@ impl Workspace {
                     }
                 }
                 Resp::Structure { tab, result } => {
+                    let mut test_dialog = None;
                     if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(tab) {
                         t.structure_loading = false;
                         match result {
                             Ok(s) => {
+                                test_dialog = test_column_dialog(tab, t, &s);
                                 t.structure = Some(s);
                                 t.structure_error = None;
                             }
                             Err(e) => t.structure_error = Some(e),
                         }
+                    }
+                    if test_dialog.is_some() {
+                        self.dialog = test_dialog;
                     }
                 }
                 Resp::Run { tab, results, error } => {
@@ -1197,17 +1205,39 @@ impl Workspace {
                     }
                 }
                 Resp::Batch { tab, result } => {
+                    // The column editor stays open while its statements run, to show an error in place.
+                    let mut in_dialog = false;
+                    if let Some(Dialog::Column { tab: dt, running, error, .. }) = &mut self.dialog {
+                        if *dt == tab && *running {
+                            *running = false;
+                            in_dialog = true;
+                            if let Err(e) = &result {
+                                *error = Some(e.clone());
+                            }
+                        }
+                    }
+                    if in_dialog {
+                        if result.is_err() {
+                            continue;
+                        }
+                        self.dialog = None;
+                    }
                     match result {
                         Ok(()) => {
                             if tab == 0 {
                                 self.toast(ctx, "Done", false);
                                 self.refresh_items();
                             } else {
+                                let mut structure = false;
                                 if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(tab) {
                                     t.committing = false;
+                                    structure = t.view == TableView::Structure;
                                 }
-                                self.toast(ctx, "Changes saved", false);
+                                self.toast(ctx, if structure { "Table updated" } else { "Changes saved" }, false);
                                 self.load_data(tab);
+                                if structure {
+                                    self.load_structure(tab);
+                                }
                             }
                         }
                         Err(e) => {
@@ -2028,6 +2058,7 @@ impl Workspace {
                                         message: "Every row in this table will be deleted. This can't be undone.".into(),
                                         statements: vec![format!("TRUNCATE TABLE {what}")],
                                         drop_item: None,
+                                        tab: 0,
                                     }));
                                     ui.close_menu();
                                 }
@@ -2044,6 +2075,7 @@ impl Workspace {
                                         message: "It will be removed from the database. This can't be undone.".into(),
                                         statements: vec![drop_sql],
                                         drop_item: Some((item.schema.clone(), item.name.clone())),
+                                        tab: 0,
                                     }));
                                     ui.close_menu();
                                 }
@@ -2339,7 +2371,7 @@ impl Workspace {
         let Some(d) = &mut self.dialog else { return };
         let mut close = false;
         match d {
-            Dialog::Confirm { title, message, statements, drop_item } => {
+            Dialog::Confirm { title, message, statements, drop_item, tab } => {
                 modal("confirm", theme).show(ctx, |ui| {
                     ui.set_width(440.0);
                     modal_title(ui, theme, title.as_str(), message.as_str());
@@ -2360,9 +2392,91 @@ impl Workspace {
                                 }
                                 let st = std::mem::take(statements);
                                 self.history.extend(st.iter().cloned());
-                                self.db.send(Req::Batch { tab: 0, statements: st });
+                                self.db.send(Req::Batch { tab: *tab, statements: st });
                                 close = true;
                             }
+                            if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+            }
+            Dialog::Column { tab, schema, table, orig, form, error, running } => {
+                let statements = sql::column_statements(&qualified(schema, table), orig.as_ref(), form);
+                modal("column", theme).show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    let (title, sub) = match orig {
+                        None => ("Add column".to_string(), format!("A new column in {table}.")),
+                        Some(o) => (format!("Edit column {}", o.name), format!("Changes to {table} run together in one transaction.")),
+                    };
+                    modal_title(ui, theme, &title, &sub);
+                    let fw = 380.0;
+                    form_row(ui, theme, "Name", |ui| {
+                        let r = ui.add(field(&mut form.name, "column_name", fw));
+                        if orig.is_none() && form.name.is_empty() && !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                            r.request_focus();
+                        }
+                    });
+                    form_row(ui, theme, "Type", |ui| {
+                        ui.add(field(&mut form.data_type, "text", fw - 108.0));
+                        egui::ComboBox::from_id_salt("coltype").selected_text("Common").width(100.0).show_ui(ui, |ui| {
+                            for t in sql::COMMON_TYPES {
+                                if ui.selectable_label(form.data_type == *t, *t).clicked() {
+                                    form.data_type = t.to_string();
+                                }
+                            }
+                        });
+                    });
+                    form_row(ui, theme, "Default", |ui| {
+                        ui.add(field(&mut form.default, "None. SQL, such as 0, now() or 'draft'", fw));
+                    });
+                    form_row(ui, theme, "", |ui| {
+                        ui.checkbox(&mut form.not_null, RichText::new("Required (NOT NULL)").color(theme.muted));
+                    });
+                    form_row(ui, theme, "Comment", |ui| {
+                        ui.add(field(&mut form.comment, "Optional", fw));
+                    });
+                    ui.add_space(10.0);
+                    Frame::new().fill(theme.input_bg).corner_radius(8).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0_f32, theme.grid_line)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| match &statements {
+                            Ok(st) if st.is_empty() => {
+                                ui.label(RichText::new("No changes yet").size(12.0).color(theme.faint));
+                            }
+                            Ok(st) => {
+                                for s in st {
+                                    ui.label(RichText::new(format!("{s};")).monospace().size(12.0).color(theme.sql.text));
+                                }
+                            }
+                            Err(e) => {
+                                ui.label(RichText::new(e).size(12.0).color(theme.faint));
+                            }
+                        });
+                    });
+                    if let Some(e) = error {
+                        ui.add_space(8.0);
+                        error_box(ui, theme, e);
+                    }
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let ready = matches!(&statements, Ok(st) if !st.is_empty()) && !*running;
+                            let label = match (orig.is_none(), *running) {
+                                (_, true) => "Saving…",
+                                (true, false) => "Add column",
+                                (false, false) => "Save changes",
+                            };
+                            ui.add_enabled_ui(ready, |ui| {
+                                if button(ui, theme, Kind::Primary, None, label, None).clicked() {
+                                    if let Ok(st) = &statements {
+                                        self.history.extend(st.iter().cloned());
+                                        self.db.send(Req::Batch { tab: *tab, statements: st.clone() });
+                                        *running = true;
+                                        *error = None;
+                                    }
+                                }
+                            });
                             if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
                                 close = true;
                             }
@@ -3203,7 +3317,7 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
 
     if t.view == TableView::Structure {
         egui::CentralPanel::default().frame(Frame::new().fill(theme.window_bg)).show_inside(ui, |ui| {
-            draw_structure(ui, theme, t, id);
+            draw_structure(ui, theme, t, id, acts);
         });
         return;
     }
@@ -3251,6 +3365,7 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
             editable: t.kind.editable(),
             row_numbers: true,
             first_row_number: t.offset,
+            row_menu: &[],
         };
         let mut gs = std::mem::take(&mut t.grid);
         let events = grid.show(ui, theme, &mut gs, &|r, c| t.cell(r, c));
@@ -3303,6 +3418,7 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                     t.offset = 0;
                     acts.push(Act::LoadData(id));
                 }
+                GridEvent::Activate(_) | GridEvent::RowMenu { .. } => {}
             }
         }
         if t.result.rows.is_empty() && t.new_rows.is_empty() && !t.loading && t.error.is_none() {
@@ -3427,7 +3543,42 @@ fn draw_filters(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, act
         });
 }
 
-fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64) {
+/// Testing aid: TABLEMUX_TEST_COLUMN opens the column editor once: "+" to add a
+/// column, "<name>" to edit one, or "<name>:<type>" to edit one with a new type.
+fn test_column_dialog(tab: u64, t: &TableTab, s: &Structure) -> Option<Dialog> {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let v = std::env::var("TABLEMUX_TEST_COLUMN").ok()?;
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let (orig, form) = if v == "+" {
+        (None, ColumnDef { name: "loyalty_points".into(), data_type: "integer".into(), not_null: true, default: "0".into(), comment: String::new() })
+    } else {
+        let (name, ty) = v.split_once(':').unwrap_or((&v, ""));
+        let r = (0..s.columns.rows.len()).find(|&r| column_def(&s.columns, r).name == name)?;
+        let orig = column_def(&s.columns, r);
+        let mut form = orig.clone();
+        if !ty.is_empty() {
+            form.data_type = ty.into();
+        }
+        (Some(orig), form)
+    };
+    Some(Dialog::Column { tab, schema: t.schema.clone(), table: t.name.clone(), orig, form, error: None, running: false })
+}
+
+/// The column editor's starting values for row `r` of the structure's column list.
+fn column_def(res: &QueryResult, r: usize) -> ColumnDef {
+    let get = |name: &str| res.columns.iter().position(|c| c == name).and_then(|i| res.rows[r].get(i).cloned().flatten()).unwrap_or_default();
+    ColumnDef {
+        name: get("column_name"),
+        data_type: get("data_type"),
+        not_null: get("is_nullable") == "NO",
+        default: get("column_default"),
+        comment: get("comment"),
+    }
+}
+
+fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, acts: &mut Vec<Act>) {
     if let Some(e) = &t.structure_error {
         error_box(ui, theme, e);
     }
@@ -3436,6 +3587,24 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64) {
         ui.allocate_rect(rect, Sense::hover());
         paint_loading(ui, theme, rect, "Loading structure…", 22.0);
         return;
+    };
+    let is_table = t.kind == ItemKind::Table;
+    // Data edits refer to columns by position, so they must be saved or discarded first.
+    let pending = t.change_count() > 0;
+    let blocked = |acts: &mut Vec<Act>| {
+        if pending {
+            acts.push(Act::Toast("Commit or discard your data changes first.".into(), true));
+        }
+        pending
+    };
+    let column_dialog = |orig: Option<ColumnDef>| Dialog::Column {
+        tab: id,
+        schema: t.schema.clone(),
+        table: t.name.clone(),
+        form: orig.clone().unwrap_or_default(),
+        orig,
+        error: None,
+        running: false,
     };
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(18.0);
@@ -3454,6 +3623,14 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64) {
                 ui.label(RichText::new(title).size(15.0).strong().color(theme.text));
                 let (cr, _) = ui.allocate_exact_size(egui::vec2(30.0, 20.0), Sense::hover());
                 chip(ui.painter(), egui::pos2(cr.left(), cr.center().y), &res.rows.len().to_string(), theme.muted, theme.hover, 11.0);
+                if is_table && title == "Columns" {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(20.0);
+                        if button(ui, theme, Kind::Secondary, Some(Icon::Plus), "Add column", None).clicked() && !blocked(acts) {
+                            acts.push(Act::Dialog(column_dialog(None)));
+                        }
+                    });
+                }
             });
             ui.add_space(8.0);
             let width = ui.available_width() - 40.0;
@@ -3464,6 +3641,8 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64) {
                 });
             } else {
                 let h = (res.rows.len() as f32) * theme.row_height + theme.row_height + 10.0;
+                let edit_columns = is_table && title == "Columns";
+                let mut events = Vec::new();
                 let card = Frame::new()
                     .corner_radius(10)
                     .fill(theme.window_bg)
@@ -3481,7 +3660,8 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64) {
                             .map(|c| GridCol { name: c.replace('_', " "), type_name: String::new(), sort: None, numeric: false })
                             .collect();
                         let mut gs = GridState::default();
-                        Grid { id: &format!("struct-{title}-{id}"), columns: &cols, n_rows: res.rows.len(), editable: false, row_numbers: false, first_row_number: 0 }
+                        let row_menu: &[&str] = if edit_columns { &["Edit column…", "!Drop column…"] } else { &[] };
+                        events = Grid { id: &format!("struct-{title}-{id}"), columns: &cols, n_rows: res.rows.len(), editable: false, row_numbers: false, first_row_number: 0, row_menu }
                             .show(ui, theme, &mut gs, &|r, c| {
                                 (res.rows[r].get(c).cloned().flatten().map(Cell::Text).unwrap_or(Cell::Null), Mark::Normal)
                             });
@@ -3491,13 +3671,42 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64) {
                 let r = card.inner.expand(1.0);
                 paint_corner_masks(ui.painter(), r, 10.0, theme.window_bg);
                 ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0_f32, theme.grid_line), egui::StrokeKind::Inside);
+                for ev in events {
+                    match ev {
+                        GridEvent::CopyCell(r, c) => acts.push(Act::Copy(res.rows[r].get(c).cloned().flatten().unwrap_or_else(|| "NULL".into()))),
+                        GridEvent::Activate(r) | GridEvent::RowMenu { row: r, item: 0 } if edit_columns => {
+                            if !blocked(acts) {
+                                acts.push(Act::Dialog(column_dialog(Some(column_def(res, r)))));
+                            }
+                        }
+                        GridEvent::RowMenu { row: r, item: 1 } if edit_columns => {
+                            let name = column_def(res, r).name;
+                            if !blocked(acts) {
+                                acts.push(Act::Dialog(Dialog::Confirm {
+                                    title: format!("Drop column {name}?"),
+                                    message: "Its data is deleted, along with indexes and constraints that use it. This can't be undone.".into(),
+                                    statements: vec![sql::drop_column_statement(&qualified(&t.schema, &t.name), &name)],
+                                    drop_item: None,
+                                    tab: id,
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             ui.add_space(26.0);
         }
-        ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            ui.label(RichText::new("Editing columns and indexes here comes in a later version — use a SQL query for now.").size(12.0).color(theme.faint));
-        });
+        if is_table {
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label(
+                    RichText::new("Double-click a column to change it, or right-click it to drop it. Editing indexes and constraints comes later; use a SQL query for now.")
+                        .size(12.0)
+                        .color(theme.faint),
+                );
+            });
+        }
         ui.add_space(20.0);
     });
 }
@@ -3631,7 +3840,7 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, a
                     .map(|c| GridCol { name: c.clone(), type_name: String::new(), sort: None, numeric: false })
                     .collect();
                 let mut gs = std::mem::take(&mut q.grid);
-                let events = Grid { id: &format!("q-{id}-{idx}"), columns: &cols, n_rows: res.rows.len(), editable: false, row_numbers: true, first_row_number: 0 }
+                let events = Grid { id: &format!("q-{id}-{idx}"), columns: &cols, n_rows: res.rows.len(), editable: false, row_numbers: true, first_row_number: 0, row_menu: &[] }
                     .show(ui, theme, &mut gs, &|r, c| {
                         (res.rows[r].get(c).cloned().flatten().map(Cell::Text).unwrap_or(Cell::Null), Mark::Normal)
                     });
