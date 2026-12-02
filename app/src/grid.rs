@@ -1,6 +1,6 @@
 //! Spreadsheet-like grid for rows: selection, inline editing, sorting and a cell menu.
 
-use crate::theme::{Theme};
+use crate::theme::{paint_icon, Icon, Theme};
 use eframe::egui::{self, Align, Align2, CornerRadius, FontId, Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit};
 use egui_extras::{Column, TableBuilder};
 use std::collections::BTreeSet;
@@ -26,6 +26,8 @@ pub struct GridCol {
     /// Some(true) ascending, Some(false) descending.
     pub sort: Option<bool>,
     pub numeric: bool,
+    /// The table this column's foreign key points to: its values get a link arrow.
+    pub link: Option<String>,
 }
 
 /// Selection: `row` is the focused row (the cursor) and `sel` the selected rows. `sel`
@@ -169,6 +171,8 @@ pub enum GridEvent {
     QuickFilter { col: usize, value: Cell },
     /// Double-click on a row of a read-only grid.
     Activate(usize),
+    /// The link arrow of a foreign-key cell was clicked.
+    Follow { row: usize, col: usize },
     /// Entry `item` of `Grid::row_menu`, chosen for `row`.
     RowMenu { row: usize, item: usize },
 }
@@ -427,14 +431,32 @@ impl<'a> Grid<'a> {
                                             if deleted {
                                                 rt = rt.strikethrough();
                                             }
-                                            if numeric {
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            // Foreign-key values end in an arrow that opens the row they point to.
+                                            let link = self.columns[c].link.as_deref().filter(|_| !deleted);
+                                            let text_rect = if link.is_some() { rect.with_max_x(rect.right() - LINK_W) } else { rect };
+                                            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+                                                if numeric {
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        ui.add_space(if link.is_some() { 2.0 } else { 10.0 });
+                                                        ui.add(egui::Label::new(rt).truncate().selectable(false));
+                                                    });
+                                                } else {
                                                     ui.add_space(10.0);
                                                     ui.add(egui::Label::new(rt).truncate().selectable(false));
-                                                });
-                                            } else {
-                                                ui.add_space(10.0);
-                                                ui.add(egui::Label::new(rt).truncate().selectable(false));
+                                                }
+                                            });
+                                            if let Some(target) = link {
+                                                let ar = Rect::from_center_size(egui::pos2(rect.right() - LINK_W / 2.0 - 1.0, rect.center().y), egui::vec2(18.0, 18.0));
+                                                let a = ui.interact(ar, ui.id().with("link"), Sense::click());
+                                                if a.hovered() {
+                                                    ui.painter().rect_filled(ar, CornerRadius::same(4), theme.accent_soft);
+                                                }
+                                                let color = if a.hovered() || selected_row { theme.accent } else { theme.faint };
+                                                paint_icon(ui.painter(), ar.shrink(3.0), Icon::ArrowRight, color);
+                                                let a = a.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Open the row in {target}"));
+                                                if a.clicked() {
+                                                    events.push(GridEvent::Follow { row: r, col: c });
+                                                }
                                             }
                                         }
                                     }
@@ -505,6 +527,12 @@ impl<'a> Grid<'a> {
                                 if ui.button("Filter by this value").clicked() {
                                     events.push(GridEvent::QuickFilter { col: c, value: value.clone() });
                                     ui.close_menu();
+                                }
+                                if let (Some(target), Cell::Text(_)) = (&self.columns[c].link, &value) {
+                                    if ui.button(format!("Open the row in {target}")).clicked() {
+                                        events.push(GridEvent::Follow { row: r, col: c });
+                                        ui.close_menu();
+                                    }
                                 }
                                 if editable {
                                     ui.separator();
@@ -583,7 +611,8 @@ impl<'a> Grid<'a> {
                     let first: String = s.lines().next().unwrap_or("").chars().take(300).collect();
                     measure(&first, if col.numeric { &mono } else { &font })
                 }
-            } + 22.0;
+            } + 22.0
+                + if col.link.is_some() { LINK_W - 8.0 } else { 0.0 };
             w = w.max(cw);
         }
         w.clamp(MIN_WIDTH, MAX_WIDTH).ceil()
@@ -591,6 +620,8 @@ impl<'a> Grid<'a> {
 }
 
 const MIN_WIDTH: f32 = 44.0;
+/// Room at the right of a foreign-key cell for its link arrow.
+const LINK_W: f32 = 22.0;
 const MAX_WIDTH: f32 = 900.0;
 
 fn default_width(c: &GridCol) -> f32 {

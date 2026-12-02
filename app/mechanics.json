@@ -7,6 +7,8 @@
     {"name": "filter operator count", "group": "filters", "value": 19},
     {"name": "contains is case-insensitive", "group": "filters", "value": true},
     {"name": "filters combine with", "group": "filters", "value": "AND"},
+    {"name": "follow foreign key", "group": "controls", "value": "click the arrow in a foreign-key cell"},
+    {"name": "followed key filter", "group": "browsing", "value": "one = filter per key column"},
     {"name": "save changes", "group": "controls", "value": "cmd+S"},
     {"name": "run current statement", "group": "controls", "value": "cmd+Return"},
     {"name": "run all statements", "group": "controls", "value": "cmd+shift+Return"},

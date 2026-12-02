@@ -28,6 +28,9 @@ ships as a single ~3.5 MB download.
 - **Browse and edit data:** page through tables and views, sort, and filter with
   operators from `=` and `IN` to `ILIKE`, `BETWEEN` and raw SQL. Edits, new rows and
   deletes are held until you save them together with ⌘S in one transaction.
+- **Follow foreign keys:** foreign-key values end in an arrow that opens the row they
+  point to, filtered and selected, in a tab of its own. Row details lists the tables that
+  point at the selected row, one click away.
 - **Multi-select and bulk editing:** select rows with ⌘-click, ⇧-click, ⇧↑↓ or ⌘A,
   then edit one cell or a field in Row details to change that column in every
   selected row. Set NULL, Duplicate, Delete and Copy work on the whole selection.

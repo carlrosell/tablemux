@@ -68,9 +68,23 @@ pub struct ColumnInfo {
     pub primary: bool,
 }
 
+/// A foreign key seen from one table: `columns` of this table match `other_columns` of
+/// `schema.table`. In `TableMeta::references` this table holds the constraint; in
+/// `referenced_by` the other table does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub schema: String,
+    pub table: String,
+    pub other_columns: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TableMeta {
     pub columns: Vec<ColumnInfo>,
+    pub references: Vec<ForeignKey>,
+    pub referenced_by: Vec<ForeignKey>,
 }
 
 impl TableMeta {
@@ -547,7 +561,11 @@ impl Worker {
              WHERE a.attrelid = {rc} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         );
         let r = self.one(&sql)?;
+        // Links are extras: an old server or a catalog quirk shouldn't stop the table loading.
+        let (references, referenced_by) = self.foreign_keys(&rc).unwrap_or_default();
         Ok(TableMeta {
+            references,
+            referenced_by,
             columns: r
                 .rows
                 .into_iter()
@@ -563,6 +581,47 @@ impl Worker {
                 })
                 .collect(),
         })
+    }
+
+    /// Foreign keys from (`references`) and to (`referenced_by`) the table `rc`. Constraints
+    /// that partitions inherit are left out, so each one shows once.
+    fn foreign_keys(&mut self, rc: &str) -> Result<(Vec<ForeignKey>, Vec<ForeignKey>), String> {
+        let names = |key: &str, rel: &str| {
+            format!(
+                "(SELECT json_agg(a.attname ORDER BY k.i) FROM unnest(c.{key}) WITH ORDINALITY k(n, i) \
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.{rel} AND a.attnum = k.n)::text"
+            )
+        };
+        let side = |dir: &str, this: &str, other: &str, this_key: &str, other_key: &str| {
+            format!(
+                "SELECT '{dir}', c.conname, n.nspname, r.relname, {}, {} FROM pg_catalog.pg_constraint c \
+                 JOIN pg_catalog.pg_class r ON r.oid = c.{other} JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
+                 WHERE c.contype = 'f' AND c.conparentid = 0 AND c.{this} = {rc}",
+                names(this_key, this),
+                names(other_key, other)
+            )
+        };
+        let sql = format!(
+            "{} UNION ALL {} ORDER BY 3, 4, 2",
+            side("out", "conrelid", "confrelid", "conkey", "confkey"),
+            side("in", "confrelid", "conrelid", "confkey", "conkey")
+        );
+        let r = self.one(&sql)?;
+        let (mut out, mut inc) = (Vec::new(), Vec::new());
+        for row in r.rows {
+            let g = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+            let list = |i: usize| serde_json::from_str::<Vec<String>>(&g(i)).unwrap_or_default();
+            let fk = ForeignKey { name: g(1), schema: g(2), table: g(3), columns: list(4), other_columns: list(5) };
+            if fk.columns.is_empty() || fk.columns.len() != fk.other_columns.len() {
+                continue;
+            }
+            if g(0) == "out" {
+                out.push(fk);
+            } else {
+                inc.push(fk);
+            }
+        }
+        Ok((out, inc))
     }
 
     fn data(&mut self, d: DataRequest) -> Result<(QueryResult, TableMeta, Option<i64>, bool), String> {
@@ -769,6 +828,44 @@ mod live_tests {
                 r => return r,
             }
         }
+    }
+
+    #[test]
+    fn live_foreign_keys() {
+        let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        assert!(matches!(wait(&h), Resp::Connected { .. }));
+        let setup = vec![
+            "DROP TABLE IF EXISTS tc_fk_line, tc_fk_order".into(),
+            "CREATE TABLE tc_fk_order (id int, part text, \"Note\" text, PRIMARY KEY (id, part))".into(),
+            "CREATE TABLE tc_fk_line (n int, oid int, opart text, parent_id int, parent_part text, \
+             FOREIGN KEY (oid, opart) REFERENCES tc_fk_order (id, part), \
+             FOREIGN KEY (parent_part, parent_id) REFERENCES tc_fk_order (part, id))"
+                .into(),
+        ];
+        h.send(Req::Batch { tab: 1, statements: setup });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        let load = |h: &mut DbHandle, table: &str| {
+            h.send(Req::Data { tab: 1, req: DataRequest { schema: "public".into(), table: table.into(), where_sql: String::new(), order_sql: String::new(), limit: 1, offset: 0, count: false } });
+            match wait(h) {
+                Resp::Data { result: Ok((_, meta, _, _)), .. } => meta,
+                _ => panic!("data failed"),
+            }
+        };
+        let line = load(&mut h, "tc_fk_line");
+        let cols = |f: &ForeignKey| (f.columns.join(","), f.table.clone(), f.other_columns.join(","));
+        let mut out: Vec<_> = line.references.iter().map(cols).collect();
+        out.sort();
+        // key order is kept, even when it differs from the column order
+        assert_eq!(out, vec![("oid,opart".into(), "tc_fk_order".into(), "id,part".into()), ("parent_part,parent_id".into(), "tc_fk_order".into(), "part,id".into())]);
+        assert!(line.referenced_by.is_empty());
+        let order = load(&mut h, "tc_fk_order");
+        assert!(order.references.is_empty());
+        let mut inc: Vec<_> = order.referenced_by.iter().map(cols).collect();
+        inc.sort();
+        assert_eq!(inc, vec![("id,part".into(), "tc_fk_line".into(), "oid,opart".into()), ("part,id".into(), "tc_fk_line".into(), "parent_part,parent_id".into())]);
+        h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_fk_line, tc_fk_order".into()] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
     }
 
     #[test]

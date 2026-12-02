@@ -44,6 +44,10 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | Bulk editing | with several rows selected, an edit started in one of them (Enter, or right-click → Edit cell) is written to that column in every selected row; leaving the value unchanged is not an edit |
 | Bulk actions | the right-click menu, ⌫ and the − Row button act on the whole selection: Set NULL, Set empty, Duplicate (copies are selected), Delete (restores when every selected row is already marked) |
 | Row details with several rows | each field shows the shared value or "Multiple values"; typing writes to every selected row that isn't marked for deletion |
+| Foreign-key links | cells of a foreign-key column end in →; clicking it (or right-click → Open the row in …, or → next to the field in Row details) opens the referenced table filtered with one `=` filter per key column, and selects the first row |
+| Which tab a link opens in | a tab already showing that table, if it has no unsaved changes and isn't the tab the link was followed from; otherwise a new tab |
+| Referenced by | Row details lists every foreign key in other tables that points at this table; clicking one opens that table filtered to the rows that point at the selected row. Shown for one saved row; keys with a NULL part link to nothing |
+| Filter bar actions | Match, Clear and Apply move to a line of their own when the bar is too narrow |
 | Copy | ⌘C copies the focused cell, or every selected row as tab-separated lines |
 | Pending changes | shown in their own bar above the bottom bar, with Review, Discard and Commit |
 

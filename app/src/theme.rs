@@ -320,6 +320,7 @@ pub enum Icon {
     Key,
     Link,
     More,
+    ArrowRight,
 }
 
 /// Line icons drawn with the painter, so they never depend on a font having a symbol.
@@ -427,6 +428,11 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::ChevronRight => {
             line(pt(-0.12, -0.3), pt(0.15, 0.0));
             line(pt(0.15, 0.0), pt(-0.12, 0.3));
+        }
+        Icon::ArrowRight => {
+            line(pt(-0.3, 0.0), pt(0.28, 0.0));
+            line(pt(0.06, -0.22), pt(0.28, 0.0));
+            line(pt(0.28, 0.0), pt(0.06, 0.22));
         }
         Icon::ChevronDown => {
             line(pt(-0.28, -0.12), pt(0.0, 0.15));

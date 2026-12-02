@@ -1,7 +1,7 @@
 //! The window: connection list, connection form and the workspace.
 
 use crate::complete::{self, Catalog};
-use crate::db::{self, DataRequest, DbHandle, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
+use crate::db::{self, DataRequest, DbHandle, ForeignKey, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
 use crate::update::{self, Updater};
@@ -117,6 +117,8 @@ struct TableTab {
     /// Rows the details panel buffer was filled from.
     details_rows: Vec<usize>,
     details_buf: Vec<String>,
+    /// Select the first row once data arrives (after following a foreign key).
+    select_first: bool,
 }
 
 struct QueryTab {
@@ -216,6 +218,8 @@ enum Act {
     Run { tab: u64, statements: Vec<String> },
     Commit(u64),
     OpenItem { item: Item, new_tab: bool, view: TableView },
+    /// Open `schema.table` filtered to the rows a foreign key links to, from tab `from`.
+    Follow { from: u64, schema: String, table: String, filters: Vec<Filter> },
     CloseTab(usize),
     NewQuery(String),
     Dialog(Dialog),
@@ -1319,6 +1323,7 @@ impl Workspace {
                     }
                 }
                 Resp::Data { tab, result } => {
+                    let mut follow = None;
                     if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(tab) {
                         t.loading = false;
                         match result {
@@ -1334,10 +1339,17 @@ impl Workspace {
                                 t.new_rows.clear();
                                 t.grid.reset();
                                 t.details_rows.clear();
+                                if std::mem::take(&mut t.select_first) && t.row_count() > 0 {
+                                    t.grid.select_one(0);
+                                }
                                 apply_test_selection(t);
+                                follow = test_follow(t);
                             }
                             Err(e) => t.error = Some(e),
                         }
+                    }
+                    if let Some((schema, table, filters)) = follow {
+                        self.open_filtered(tab, schema, table, filters);
                     }
                 }
                 Resp::Structure { tab, result } => {
@@ -1576,6 +1588,44 @@ impl Workspace {
         }
     }
 
+    /// Shows the rows of `schema.table` that match `filters`, in a tab of their own. A tab
+    /// already showing that table is reused unless it has unsaved changes or is `from`, so
+    /// following a key never replaces the rows it was followed from.
+    fn open_filtered(&mut self, from: u64, schema: String, table: String, filters: Vec<Filter>) {
+        let reuse = self.tabs.iter().position(|tab| {
+            tab.id != from && matches!(&tab.kind, TabKind::Table(t) if t.schema == schema && t.name == table && t.change_count() == 0)
+        });
+        let id = match reuse {
+            Some(i) => {
+                self.active = Some(i);
+                self.tabs[i].id
+            }
+            None => {
+                let item = self.items.iter().find(|i| i.schema == schema && i.name == table).cloned().unwrap_or(Item {
+                    schema,
+                    name: table,
+                    kind: ItemKind::Table,
+                    oid: String::new(),
+                    args: String::new(),
+                });
+                let id = self.next_id;
+                self.next_id += 1;
+                self.tabs.push(Tab { id, kind: TabKind::Table(Box::new(TableTab::new(&item, TableView::Data, self.conn.row_limit()))) });
+                self.active = Some(self.tabs.len() - 1);
+                id
+            }
+        };
+        if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(id) {
+            t.view = TableView::Data;
+            t.filters = filters;
+            t.filters_or = false;
+            t.show_filters = true;
+            t.offset = 0;
+            t.select_first = true;
+        }
+        self.load_data(id);
+    }
+
     fn commit(&mut self, ctx: &egui::Context, id: u64) {
         let Some(Tab { kind: TabKind::Table(t), .. }) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
         if t.change_count() == 0 {
@@ -1596,6 +1646,7 @@ impl Workspace {
             match a {
                 Act::LoadData(id) => self.load_data(id),
                 Act::LoadStructure(id) => self.load_structure(id),
+                Act::Follow { from, schema, table, filters } => self.open_filtered(from, schema, table, filters),
                 Act::Run { tab, statements } => {
                     if statements.is_empty() {
                         continue;
@@ -2272,6 +2323,8 @@ impl Workspace {
     }
 
     fn draw_details(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let mut follow: Option<Result<(String, String, Vec<Filter>), String>> = None;
+        let mut from = 0;
         egui::SidePanel::right("details")
             .default_width(290.0)
             .width_range(200.0..=600.0)
@@ -2306,6 +2359,7 @@ impl Workspace {
                     empty(ui);
                     return;
                 };
+                from = self.tabs[a].id;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match &mut self.tabs[a].kind {
                     TabKind::Table(t) => {
                         // One row or several: with several, each field shows the shared value
@@ -2335,6 +2389,11 @@ impl Workspace {
                             let is_pk = t.meta.columns.iter().any(|m| m.name == name && m.primary);
                             let value = common(t, c);
                             let modified = rows.iter().any(|&r| t.cell(r, c).1 == Mark::Modified);
+                            // A foreign-key field links to the row it points to.
+                            let link = match (&value, rows.len()) {
+                                (Some(Cell::Text(_)), 1) => t.meta.references.iter().find(|f| f.columns.contains(&name)),
+                                _ => None,
+                            };
                             ui.horizontal(|ui| {
                                 if is_pk {
                                     let (kr, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), Sense::hover());
@@ -2342,6 +2401,14 @@ impl Workspace {
                                 }
                                 ui.label(RichText::new(&name).size(12.0).strong().color(theme.text));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some(fk) = link {
+                                        if icon_button_sized(ui, theme, Icon::ArrowRight, &format!("Open the row in {}", fk.table), 20.0, false).clicked() {
+                                            follow = Some(match t.link_filters(rows[0], fk) {
+                                                Some(f) => Ok((fk.schema.clone(), fk.table.clone(), f)),
+                                                None => Err(format!("Part of the key to {} is NULL, so it points to no row", fk.table)),
+                                            });
+                                        }
+                                    }
                                     ui.label(RichText::new(ty).monospace().size(10.5).color(theme.faint));
                                     if modified {
                                         let (dr, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
@@ -2382,6 +2449,20 @@ impl Workspace {
                             }
                             ui.add_space(10.0);
                         }
+                        // Rows of other tables that point at this one (saved rows only).
+                        if rows.len() == 1 && rows[0] < t.result.rows.len() && needle.is_empty() && !t.meta.referenced_by.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(section_label("Referenced by", theme));
+                            ui.add_space(4.0);
+                            for fk in &t.meta.referenced_by {
+                                let Some(filters) = t.link_filters(rows[0], fk) else { continue };
+                                let title = if fk.schema == t.schema { fk.table.clone() } else { format!("{}.{}", fk.schema, fk.table) };
+                                let tip = format!("Open the rows of {title} whose {} match this row", fk.other_columns.join(", "));
+                                if link_row(ui, theme, &title, &fk.other_columns.join(", ")).on_hover_text(tip).clicked() {
+                                    follow = Some(Ok((fk.schema.clone(), fk.table.clone(), filters)));
+                                }
+                            }
+                        }
                     }
                     TabKind::Query(q) => {
                         let Some(res) = q.results.get(q.active_result) else {
@@ -2412,6 +2493,11 @@ impl Workspace {
                     }
                 });
             });
+        match follow {
+            Some(Ok((schema, table, filters))) => self.open_filtered(from, schema, table, filters),
+            Some(Err(e)) => self.toast(ctx, e, true),
+            None => {}
+        }
     }
 
     fn draw_console(&mut self, ctx: &egui::Context, theme: &Theme) {
@@ -2973,6 +3059,23 @@ fn grid_nav(ctx: &egui::Context, g: &mut GridState, rows: usize, cols: usize) {
 
 /// Testing aid: TABLEMUX_TEST_SELECT=<first>-<last> selects those rows (0-based) when a
 /// table loads; TABLEMUX_TEST_BULK=<column>=<value> then sets that column in all of them.
+/// Testing aid: TABLEMUX_TEST_FOLLOW follows a link from the focused row of the first table
+/// that loads, once: a column name follows its foreign key, "<table" opens `table`'s rows
+/// that reference this one.
+fn test_follow(t: &TableTab) -> Option<(String, String, Vec<Filter>)> {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let spec = std::env::var("TABLEMUX_TEST_FOLLOW").ok()?;
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let row = t.grid.row.unwrap_or(0);
+    let fk = match spec.strip_prefix('<') {
+        Some(table) => t.meta.referenced_by.iter().find(|f| f.table == table)?,
+        None => t.meta.references.iter().find(|f| f.columns.contains(&spec))?,
+    };
+    Some((fk.schema.clone(), fk.table.clone(), t.link_filters(row, fk)?))
+}
+
 fn apply_test_selection(t: &mut TableTab) {
     let Ok(spec) = std::env::var("TABLEMUX_TEST_SELECT") else { return };
     let Some((a, b)) = spec.split_once('-').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))) else {
@@ -3059,11 +3162,28 @@ impl TableTab {
             paging_text: (limit.to_string(), "0".into()),
             details_rows: Vec::new(),
             details_buf: Vec::new(),
+            select_first: false,
         }
     }
 
     fn row_count(&self) -> usize {
         self.result.rows.len() + self.new_rows.len()
+    }
+
+    /// Filters on `fk`'s other table that find the rows row `r` links to, or None when part
+    /// of the key is NULL (such a row links to nothing).
+    fn link_filters(&self, r: usize, fk: &ForeignKey) -> Option<Vec<Filter>> {
+        fk.columns
+            .iter()
+            .zip(&fk.other_columns)
+            .map(|(mine, theirs)| {
+                let c = self.result.columns.iter().position(|n| n == mine)?;
+                match self.cell(r, c).0 {
+                    Cell::Text(v) => Some(Filter { column: theirs.clone(), op: FilterOp::Eq, value: v, ..Default::default() }),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     fn change_count(&self) -> usize {
@@ -3621,6 +3741,7 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                     numeric: is_numeric_type(&ty),
                     type_name: ty,
                     sort: t.sort.as_ref().filter(|(s, _)| s == c).map(|(_, asc)| *asc),
+                    link: t.meta.references.iter().find(|f| f.columns.contains(c)).map(|f| f.table.clone()),
                 }
             })
             .collect();
@@ -3684,6 +3805,15 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                     t.offset = 0;
                     acts.push(Act::LoadData(id));
                 }
+                GridEvent::Follow { row, col } => {
+                    let name = &t.result.columns[col];
+                    if let Some(fk) = t.meta.references.iter().find(|f| f.columns.contains(name)) {
+                        match t.link_filters(row, fk) {
+                            Some(filters) => acts.push(Act::Follow { from: id, schema: fk.schema.clone(), table: fk.table.clone(), filters }),
+                            None => acts.push(Act::Toast(format!("Part of the key to {} is NULL, so it points to no row", fk.table), true)),
+                        }
+                    }
+                }
                 GridEvent::Activate(_) | GridEvent::RowMenu { .. } => {}
             }
         }
@@ -3694,6 +3824,25 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
             });
         }
     });
+}
+
+/// A full-width clickable row: a table icon, `title`, `sub` in a fainter colour and an arrow.
+fn link_row(ui: &mut egui::Ui, theme: &Theme, title: &str, sub: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(6), theme.hover);
+    }
+    let y = rect.center().y;
+    paint_icon(p, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), Vec2::splat(14.0)), Icon::Table, theme.muted);
+    let clip = p.with_clip_rect(rect.with_max_x(rect.right() - 28.0));
+    let g = clip.layout_no_wrap(title.to_string(), egui::FontId::proportional(12.5), theme.text);
+    let w = g.size().x;
+    clip.galley(egui::pos2(rect.left() + 30.0, y - g.size().y / 2.0), g, theme.text);
+    clip.text(egui::pos2(rect.left() + 30.0 + w + 8.0, y), Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), theme.faint);
+    let arrow = if resp.hovered() { theme.accent } else { theme.faint };
+    paint_icon(p, egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, y), Vec2::splat(14.0)), Icon::ArrowRight, arrow);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn group(n: i64) -> String {
@@ -3723,6 +3872,25 @@ fn draw_filters(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, act
             let mut remove = None;
             let mut add_after = None;
             let n = t.filters.len();
+            // Match, Clear and Apply sit at the end of the first row, or on a line of their
+            // own when the panel is too narrow for both.
+            let actions_w = 180.0 + if n > 1 { 170.0 } else { 0.0 };
+            let own_line = ui.available_width() < 24.0 + 160.0 + 118.0 + 120.0 + 64.0 + 40.0 + actions_w;
+            let actions = |ui: &mut egui::Ui, filters_or: &mut bool, apply: &mut bool, remove: &mut Option<usize>| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, theme, Kind::Primary, None, "Apply", Some("↩")).clicked() {
+                        *apply = true;
+                    }
+                    if button(ui, theme, Kind::Ghost, None, "Clear", None).on_hover_text("Reload without filters").clicked() {
+                        *remove = Some(usize::MAX);
+                    }
+                    if n > 1 {
+                        segmented(ui, theme, filters_or, &[(false, "All"), (true, "Any")]);
+                        ui.label(RichText::new("Match").color(theme.faint));
+                    }
+                });
+            };
+            let mut filters_or = t.filters_or;
             for (i, f) in t.filters.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -3747,14 +3915,18 @@ fn draw_filters(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, act
                             FilterOp::Raw => "price > 10 AND …",
                             _ => "Value",
                         };
-                        let w = if f.op.needs_second() { 150.0 } else { 280.0 };
+                        // Leave room for + and −, and (on every row, so the fields line up)
+                        // for Clear, Apply and the Match switch on the first row.
+                        let right = 2.0 * 32.0 + 24.0 + if own_line { 0.0 } else { actions_w };
+                        let room = (ui.available_width() - right).clamp(90.0, 280.0);
+                        let w = if f.op.needs_second() { ((room - 34.0) / 2.0).max(60.0) } else { room };
                         let r = ui.add(field(&mut f.value, hint, w));
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             apply = true;
                         }
                         if f.op.needs_second() {
                             ui.label(RichText::new("and").color(theme.faint));
-                            let r2 = ui.add(field(&mut f.value2, "Value", 150.0));
+                            let r2 = ui.add(field(&mut f.value2, "Value", w));
                             if r2.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                 apply = true;
                             }
@@ -3766,23 +3938,16 @@ fn draw_filters(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, act
                     if icon_button_sized(ui, theme, Icon::Minus, "Remove this filter", 26.0, false).clicked() {
                         remove = Some(i);
                     }
-                    if i == 0 {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if button(ui, theme, Kind::Primary, None, "Apply", Some("↩")).clicked() {
-                                apply = true;
-                            }
-                            if button(ui, theme, Kind::Ghost, None, "Clear", None).on_hover_text("Reload without filters").clicked() {
-                                remove = Some(usize::MAX);
-                            }
-                            if n > 1 {
-                                segmented(ui, theme, &mut t.filters_or, &[(false, "All"), (true, "Any")]);
-                                ui.label(RichText::new("Match").color(theme.faint));
-                            }
-                        });
+                    if i == 0 && !own_line {
+                        actions(ui, &mut filters_or, &mut apply, &mut remove);
                     }
                 });
                 ui.add_space(2.0);
             }
+            if own_line {
+                ui.horizontal(|ui| actions(ui, &mut filters_or, &mut apply, &mut remove));
+            }
+            t.filters_or = filters_or;
             if let Some(i) = add_after {
                 let col = t.filters[i].column.clone();
                 t.filters.insert(i + 1, Filter { column: col, ..Default::default() });
@@ -3949,7 +4114,7 @@ fn draw_structure(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, a
                         let cols: Vec<GridCol> = res
                             .columns
                             .iter()
-                            .map(|c| GridCol { name: c.replace('_', " "), type_name: String::new(), sort: None, numeric: false })
+                            .map(|c| GridCol { name: c.replace('_', " "), type_name: String::new(), sort: None, numeric: false, link: None })
                             .collect();
                         let mut gs = GridState::default();
                         let row_menu: &[&str] = if edit_columns {
@@ -4261,7 +4426,7 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, c
                 let cols: Vec<GridCol> = res
                     .columns
                     .iter()
-                    .map(|c| GridCol { name: c.clone(), type_name: String::new(), sort: None, numeric: false })
+                    .map(|c| GridCol { name: c.clone(), type_name: String::new(), sort: None, numeric: false, link: None })
                     .collect();
                 let mut gs = std::mem::take(&mut q.grid);
                 let events = Grid { id: &format!("q-{id}-{idx}"), columns: &cols, n_rows: res.rows.len(), editable: false, row_numbers: true, first_row_number: 0, row_menu: &[] }
