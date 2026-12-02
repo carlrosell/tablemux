@@ -2,7 +2,7 @@
 
 use crate::db::{self, DataRequest, DbHandle, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
-use crate::model::{Connection, PasswordMode, SslMode, Store, Tag};
+use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
 use crate::sql::{self, ident, literal, qualified, Filter, FilterOp};
 use crate::theme::{
     self, alpha, button, chip, error_box, text_trunc, truncate, icon_button, icon_button_sized, icon_toggle, paint_icon, rgb, search_field,
@@ -219,6 +219,10 @@ impl App {
                 c.tag = Tag::Local;
                 c.color = [0xDA, 0xEB, 0xC2];
                 c.name = "Shop (local)".into();
+                // TABLEMUX_TEST_SSH='{"host":"127.0.0.1","port":2222,...}' goes through an SSH tunnel
+                if let Some(ssh) = std::env::var("TABLEMUX_TEST_SSH").ok().and_then(|j| serde_json::from_str::<Ssh>(&j).ok()) {
+                    c.ssh = Ssh { enabled: true, ..ssh };
+                }
                 ws = Some(Workspace::new(c, &cc.egui_ctx));
                 test_open = Some((
                     std::env::var("TABLEMUX_TEST_OPEN").unwrap_or_default(),
@@ -228,8 +232,12 @@ impl App {
             }
         }
         let mut welcome = Welcome::default();
-        if std::env::var("TABLEMUX_TEST_FORM").is_ok() {
+        if let Ok(v) = std::env::var("TABLEMUX_TEST_FORM") {
             open_new_form(&mut welcome);
+            // TABLEMUX_TEST_FORM=ssh opens the form with the SSH section filled in
+            if let (Some(f), "ssh") = (&mut welcome.form, v.as_str()) {
+                f.conn.ssh = Ssh { enabled: true, host: "bastion.example.com".into(), user: "deploy".into(), key_file: "~/.ssh/id_ed25519".into(), ..Default::default() };
+            }
         }
         App { theme, store: Store::load(), welcome, ws, shot, test_open, frame: 0 }
     }
@@ -435,6 +443,7 @@ fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut W
                     needle.is_empty()
                         || c.display_name().to_lowercase().contains(&needle)
                         || c.host.to_lowercase().contains(&needle)
+                        || (c.ssh.enabled && c.ssh.host.to_lowercase().contains(&needle))
                         || c.database.to_lowercase().contains(&needle)
                 })
                 .collect();
@@ -510,7 +519,7 @@ fn draw_welcome(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut W
                             c.host,
                             c.port,
                             c.database_or_default()
-                        ),
+                        ) + &if c.ssh.enabled { format!("  ·  via {}", c.ssh.host.trim()) } else { String::new() },
                         egui::FontId::monospace(11.5),
                         theme.muted,
                         text_right - tx,
@@ -705,98 +714,105 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
             });
         });
         ui.add_space(18.0);
-        let c = &mut form.conn;
-        let fw = 400.0;
-        ui.label(section_label("General", theme));
-        ui.add_space(6.0);
-        form_row(ui, theme, "Name", |ui| {
-            ui.add(field(&mut c.name, "My database", fw));
-        });
-        form_row(ui, theme, "Color", |ui| {
-            for col in theme::STATUS_COLORS {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
-                let center = rect.center();
-                if c.color == col {
-                    ui.painter().circle_stroke(center, 11.5, Stroke::new(2.0_f32, theme.accent));
+        // The fields scroll in short windows so the buttons stay on screen.
+        let max_h = (ctx.screen_rect().height() - 230.0).max(160.0);
+        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            let c = &mut form.conn;
+            let fw = 400.0;
+            ui.label(section_label("General", theme));
+            ui.add_space(6.0);
+            form_row(ui, theme, "Name", |ui| {
+                ui.add(field(&mut c.name, "My database", fw));
+            });
+            form_row(ui, theme, "Color", |ui| {
+                for col in theme::STATUS_COLORS {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+                    let center = rect.center();
+                    if c.color == col {
+                        ui.painter().circle_stroke(center, 11.5, Stroke::new(2.0_f32, theme.accent));
+                    }
+                    ui.painter().circle_filled(center, 8.5, rgb(col));
+                    ui.painter().circle_stroke(center, 8.5, Stroke::new(1.0_f32, if theme.dark { alpha(Color32::WHITE, 30) } else { Color32::from_black_alpha(30) }));
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        c.color = col;
+                    }
                 }
-                ui.painter().circle_filled(center, 8.5, rgb(col));
-                ui.painter().circle_stroke(center, 8.5, Stroke::new(1.0_f32, if theme.dark { alpha(Color32::WHITE, 30) } else { Color32::from_black_alpha(30) }));
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.add_space(10.0);
+                egui::ComboBox::from_id_salt("tag")
+                    .selected_text(RichText::new(c.tag.label()).color(tag_color(c.tag)))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for t in Tag::ALL {
+                            ui.selectable_value(&mut c.tag, t, RichText::new(t.label()).color(tag_color(t)));
+                        }
+                    });
+            });
+            ui.add_space(8.0);
+            ui.label(section_label("Server", theme));
+            ui.add_space(6.0);
+            form_row(ui, theme, "Host / Socket", |ui| {
+                ui.add(field(&mut c.host, "127.0.0.1", fw - 98.0 - ui.spacing().item_spacing.x));
+                let mut port = c.port.to_string();
+                if ui.add(field(&mut port, "5432", 90.0)).on_hover_text("Port").changed() {
+                    c.port = port.trim().parse().unwrap_or(if port.trim().is_empty() { 5432 } else { c.port });
                 }
-                if resp.clicked() {
-                    c.color = col;
-                }
-            }
-            ui.add_space(10.0);
-            egui::ComboBox::from_id_salt("tag")
-                .selected_text(RichText::new(c.tag.label()).color(tag_color(c.tag)))
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for t in Tag::ALL {
-                        ui.selectable_value(&mut c.tag, t, RichText::new(t.label()).color(tag_color(t)));
+            });
+            form_row(ui, theme, "User", |ui| {
+                ui.add(field(&mut c.user, "postgres", fw));
+            });
+            form_row(ui, theme, "Password", |ui| {
+                let enabled = c.password_mode == PasswordMode::Store;
+                ui.add_enabled(enabled, field(&mut c.password, "Password", fw - 160.0).password(true));
+                egui::ComboBox::from_id_salt("pwmode").selected_text(c.password_mode.label()).width(150.0).show_ui(ui, |ui| {
+                    for m in [PasswordMode::Store, PasswordMode::AskEveryTime, PasswordMode::NoPassword] {
+                        ui.selectable_value(&mut c.password_mode, m, m.label());
                     }
                 });
-        });
-        ui.add_space(8.0);
-        ui.label(section_label("Server", theme));
-        ui.add_space(6.0);
-        form_row(ui, theme, "Host / Socket", |ui| {
-            ui.add(field(&mut c.host, "127.0.0.1", fw - 98.0 - ui.spacing().item_spacing.x));
-            let mut port = c.port.to_string();
-            if ui.add(field(&mut port, "5432", 90.0)).on_hover_text("Port").changed() {
-                c.port = port.trim().parse().unwrap_or(if port.trim().is_empty() { 5432 } else { c.port });
-            }
-        });
-        form_row(ui, theme, "User", |ui| {
-            ui.add(field(&mut c.user, "postgres", fw));
-        });
-        form_row(ui, theme, "Password", |ui| {
-            let enabled = c.password_mode == PasswordMode::Store;
-            ui.add_enabled(enabled, field(&mut c.password, "Password", fw - 160.0).password(true));
-            egui::ComboBox::from_id_salt("pwmode").selected_text(c.password_mode.label()).width(150.0).show_ui(ui, |ui| {
-                for m in [PasswordMode::Store, PasswordMode::AskEveryTime, PasswordMode::NoPassword] {
-                    ui.selectable_value(&mut c.password_mode, m, m.label());
-                }
             });
-        });
-        form_row(ui, theme, "Database", |ui| {
-            ui.add(field(&mut c.database, "postgres", fw));
-        });
-        ui.add_space(8.0);
-        ui.label(section_label("Options", theme));
-        ui.add_space(6.0);
-        form_row(ui, theme, "SSL", |ui| {
-            segmented(ui, theme, &mut c.ssl_mode, &[(SslMode::Disable, "Off"), (SslMode::Prefer, "Preferred"), (SslMode::Require, "Required")]);
-        });
-        form_row(ui, theme, "Rows per page", |ui| {
-            if ui.add(field(&mut form.limit_text, "1000", 90.0)).changed() {
-                c.limit_rows = form.limit_text.trim().parse().unwrap_or(0);
+            form_row(ui, theme, "Database", |ui| {
+                ui.add(field(&mut c.database, "postgres", fw));
+            });
+            if c.ssh.enabled {
+                draw_ssh_fields(ui, theme, &mut c.ssh, fw);
             }
             ui.add_space(8.0);
-            ui.checkbox(&mut c.show_system_schemas, RichText::new("Show system schemas").color(theme.muted));
-        });
-        form_row(ui, theme, "Startup SQL", |ui| {
-            if ui
-                .link(RichText::new(if form.show_bootstrap { "Hide" } else { "Add commands to run after connecting…" }).color(theme.accent))
-                .clicked()
-            {
-                form.show_bootstrap = !form.show_bootstrap;
+            ui.label(section_label("Options", theme));
+            ui.add_space(6.0);
+            form_row(ui, theme, "SSL", |ui| {
+                segmented(ui, theme, &mut c.ssl_mode, &[(SslMode::Disable, "Off"), (SslMode::Prefer, "Preferred"), (SslMode::Require, "Required")]);
+            });
+            form_row(ui, theme, "Rows per page", |ui| {
+                if ui.add(field(&mut form.limit_text, "1000", 90.0)).changed() {
+                    c.limit_rows = form.limit_text.trim().parse().unwrap_or(0);
+                }
+                ui.add_space(8.0);
+                ui.checkbox(&mut c.show_system_schemas, RichText::new("Show system schemas").color(theme.muted));
+            });
+            form_row(ui, theme, "Startup SQL", |ui| {
+                if ui
+                    .link(RichText::new(if form.show_bootstrap { "Hide" } else { "Add commands to run after connecting…" }).color(theme.accent))
+                    .clicked()
+                {
+                    form.show_bootstrap = !form.show_bootstrap;
+                }
+            });
+            if form.show_bootstrap {
+                ui.horizontal(|ui| {
+                    ui.add_space(118.0);
+                    ui.add(
+                        TextEdit::multiline(&mut c.startup_commands)
+                            .code_editor()
+                            .desired_rows(3)
+                            .desired_width(fw)
+                            .margin(egui::vec2(9.0, 6.0))
+                            .hint_text("SET search_path TO public;"),
+                    );
+                });
             }
         });
-        if form.show_bootstrap {
-            ui.horizontal(|ui| {
-                ui.add_space(118.0);
-                ui.add(
-                    TextEdit::multiline(&mut c.startup_commands)
-                        .code_editor()
-                        .desired_rows(3)
-                        .desired_width(fw)
-                        .margin(egui::vec2(9.0, 6.0))
-                        .hint_text("SET search_path TO public;"),
-                );
-            });
-        }
         ui.add_space(10.0);
         let status = match &form.test {
             TestState::Idle => None,
@@ -826,9 +842,17 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(false, |ui| {
-                button(ui, theme, Kind::Ghost, Some(Icon::Key), "Over SSH", None).on_disabled_hover_text("SSH tunnels are planned for a later version");
-            });
+            let ssh = &mut form.conn.ssh;
+            if ssh.enabled {
+                if button(ui, theme, Kind::Ghost, Some(Icon::Close), "Remove SSH", None).clicked() {
+                    ssh.enabled = false;
+                }
+            } else if button(ui, theme, Kind::Ghost, Some(Icon::Key), "Over SSH", None)
+                .on_hover_text("Connect through an SSH server, using your ~/.ssh setup")
+                .clicked()
+            {
+                ssh.enabled = true;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, theme, Kind::Primary, None, "Connect", Some("↩")).clicked() {
                     connect = true;
@@ -872,6 +896,45 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
     } else if close {
         w.form = None;
     }
+}
+
+/// The SSH tunnel part of the connection form.
+fn draw_ssh_fields(ui: &mut egui::Ui, theme: &Theme, s: &mut Ssh, fw: f32) {
+    ui.add_space(8.0);
+    ui.label(section_label("SSH tunnel", theme));
+    ui.add_space(6.0);
+    form_row(ui, theme, "SSH host", |ui| {
+        ui.add(field(&mut s.host, "bastion.example.com or a ~/.ssh/config name", fw - 98.0 - ui.spacing().item_spacing.x));
+        let mut port = if s.port == 0 { String::new() } else { s.port.to_string() };
+        if ui.add(field(&mut port, "22", 90.0)).on_hover_text("SSH port").changed() {
+            s.port = port.trim().parse().unwrap_or(if port.trim().is_empty() { 0 } else { s.port });
+        }
+    });
+    form_row(ui, theme, "SSH user", |ui| {
+        let me = std::env::var("USER").unwrap_or_default();
+        ui.add(field(&mut s.user, &me, fw));
+    });
+    form_row(ui, theme, "Key", |ui| {
+        ui.add(field(&mut s.key_file, "SSH agent and default keys", fw - 160.0));
+        egui::ComboBox::from_id_salt("sshkey").selected_text("Choose…").width(150.0).show_ui(ui, |ui| {
+            if ui.selectable_label(s.key_file.is_empty(), "Agent and default keys").clicked() {
+                s.key_file.clear();
+            }
+            for k in crate::tunnel::find_keys() {
+                if ui.selectable_label(s.key_file == k, &k).clicked() {
+                    s.key_file = k;
+                }
+            }
+        });
+    });
+    form_row(ui, theme, "SSH password", |ui| {
+        ui.add(field(&mut s.password, "Password or key passphrase (optional)", fw).password(true));
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(118.0 + ui.spacing().item_spacing.x);
+        ui.label(RichText::new("Host and port under Server are as seen from the SSH server.").size(12.0).color(theme.muted));
+    });
+    ui.add_space(4.0);
 }
 
 fn draw_url_import(ctx: &egui::Context, theme: &Theme, w: &mut Welcome) {

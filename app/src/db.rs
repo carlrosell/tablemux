@@ -2,6 +2,7 @@
 
 use crate::model::{Connection, SslMode};
 use crate::sql::{literal, qualified, regclass};
+use crate::tunnel::Tunnel;
 use eframe::egui;
 use postgres::{Client, Config, NoTls, SimpleQueryMessage};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -215,9 +216,32 @@ pub fn connect(c: &Connection) -> Result<(Client, CancelFn), String> {
     Ok((client, cancel))
 }
 
+/// Connects directly, or through an SSH tunnel that has to stay open as long as the
+/// client is used.
+pub fn open(c: &Connection) -> Result<(Client, CancelFn, Option<Tunnel>), String> {
+    if !c.ssh.enabled {
+        let (client, cancel) = connect(c)?;
+        return Ok((client, cancel, None));
+    }
+    let tunnel = Tunnel::open(&c.ssh, &c.host, c.port)?;
+    let mut local = c.clone();
+    local.host = "127.0.0.1".into();
+    local.port = tunnel.port;
+    let (client, cancel) = connect(&local).map_err(|e| {
+        // give ssh a moment to report why the forward failed
+        std::thread::sleep(Duration::from_millis(100));
+        let host = if c.host.trim().is_empty() { "127.0.0.1" } else { c.host.trim() };
+        match tunnel.forward_error() {
+            Some(why) => format!("The SSH server {} couldn't reach the database at {host}:{}: {why}.", c.ssh.host.trim(), c.port),
+            None => format!("{e}\n(The SSH tunnel opened, so check the host and port as seen from {}.)", c.ssh.host.trim()),
+        }
+    })?;
+    Ok((client, cancel, Some(tunnel)))
+}
+
 /// Test a connection: connect, ask for the version, disconnect.
 pub fn test(c: &Connection) -> Result<String, String> {
-    let (mut client, _) = connect(c)?;
+    let (mut client, _, _tunnel) = open(c)?;
     let v = server_version(&mut client)?;
     Ok(v)
 }
@@ -286,6 +310,9 @@ fn simple(client: &mut Client, sql: &str) -> Result<Vec<QueryResult>, String> {
 struct Worker {
     conn: Connection,
     client: Client,
+    /// Kept open for as long as `client` uses it.
+    tunnel: Option<Tunnel>,
+    cancel: Arc<Mutex<Option<CancelFn>>>,
     tx: Sender<Resp>,
     ctx: egui::Context,
 }
@@ -297,9 +324,27 @@ impl Worker {
         let ms = t.elapsed().as_millis();
         let _ = self.tx.send(Resp::Log { sql: sql.to_string(), ms, ok: r.is_ok() });
         if r.is_err() && self.client.is_closed() {
-            // connection dropped: reconnect once and retry
-            if let Ok((c, _)) = connect(&self.conn) {
+            // connection dropped: reconnect once (with a new tunnel if that closed too) and retry
+            if self.tunnel.as_mut().is_some_and(|t| !t.is_alive()) {
+                self.tunnel = None;
+            }
+            let reconnected = match &self.tunnel {
+                Some(t) => {
+                    let mut local = self.conn.clone();
+                    local.host = "127.0.0.1".into();
+                    local.port = t.port;
+                    connect(&local).map(|(c, cancel)| (c, cancel, None))
+                }
+                None => open(&self.conn),
+            };
+            if let Ok((c, cancel, tunnel)) = reconnected {
                 self.client = c;
+                if tunnel.is_some() {
+                    self.tunnel = tunnel;
+                }
+                if let Ok(mut g) = self.cancel.lock() {
+                    *g = Some(cancel);
+                }
                 return simple(&mut self.client, sql);
             }
         }
@@ -527,7 +572,7 @@ fn worker(
     cancel: Arc<Mutex<Option<CancelFn>>>,
     ctx: egui::Context,
 ) {
-    let (client, cancel_fn) = match connect(&conn) {
+    let (client, cancel_fn, tunnel) = match open(&conn) {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(Resp::ConnectFailed(e));
@@ -538,7 +583,7 @@ fn worker(
     if let Ok(mut g) = cancel.lock() {
         *g = Some(cancel_fn);
     }
-    let mut w = Worker { conn: conn.clone(), client, tx: tx.clone(), ctx: ctx.clone() };
+    let mut w = Worker { conn: conn.clone(), client, tunnel, cancel, tx: tx.clone(), ctx: ctx.clone() };
     if !conn.startup_commands.trim().is_empty() {
         let _ = w.q(&conn.startup_commands);
     }

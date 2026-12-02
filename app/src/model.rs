@@ -68,6 +68,22 @@ impl SslMode {
     }
 }
 
+/// Reach the database through an SSH server. Empty fields fall back to ~/.ssh/config
+/// and ssh's own defaults.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Ssh {
+    pub enabled: bool,
+    pub host: String,
+    /// 0 = ssh's default (22, or the port in ~/.ssh/config).
+    pub port: u16,
+    pub user: String,
+    /// Private key file; empty = the SSH agent and default keys.
+    pub key_file: String,
+    /// Password, or the key's passphrase; empty = none.
+    pub password: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Connection {
@@ -87,6 +103,7 @@ pub struct Connection {
     pub startup_commands: String,
     /// 0 = default (DEFAULT_ROW_LIMIT).
     pub limit_rows: u32,
+    pub ssh: Ssh,
 }
 
 impl Default for Connection {
@@ -106,6 +123,7 @@ impl Default for Connection {
             show_system_schemas: false,
             startup_commands: String::new(),
             limit_rows: 0,
+            ssh: Ssh::default(),
         }
     }
 }

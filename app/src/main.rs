@@ -5,6 +5,7 @@ mod icon;
 mod model;
 mod sql;
 mod theme;
+mod tunnel;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ fn test_size() -> Option<[f32; 2]> {
 }
 
 fn main() -> eframe::Result<()> {
+    tunnel::run_helper_modes();
     let args: Vec<String> = std::env::args().collect();
     let shot = args
         .iter()

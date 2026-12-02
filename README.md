@@ -22,6 +22,9 @@ ships as a single ~3.5 MB download.
   testing, staging, production), or paste a `postgres://` URL to fill the form.
   Supports SSL (disable / preferred / required) and startup commands that run right
   after connecting.
+- **SSH tunnels:** reach databases behind a bastion host. TableMux uses your Mac's
+  `ssh`, so `~/.ssh/config` names, the SSH agent, keys and `known_hosts` all work as
+  they do in Terminal.
 - **Browse and edit data:** page through tables and views, sort, and filter with
   operators from `=` and `IN` to `ILIKE`, `BETWEEN` and raw SQL. Edits, new rows and
   deletes are held until you save them together with ⌘S in one transaction.
@@ -74,7 +77,8 @@ Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
 Connections and preferences are stored only on your Mac, in
 `~/Library/Application Support/TableMux/`. Saved passwords go in
 `connections.json` in that folder, readable only by your user account (mode `600`),
-not in the macOS Keychain. Choose **Ask every time** in a connection's password
+not in the macOS Keychain. That includes an SSH password or key passphrase if you
+enter one; leave it empty to use your SSH agent instead. Choose **Ask every time** in a connection's password
 setting if you'd rather not store one.
 
 ## Build from source
@@ -123,6 +127,7 @@ the **Open Anyway** prompt on first launch.
 | `app/src/grid.rs` | The data grid |
 | `app/src/sql.rs` | Statement splitting, highlighting, filter SQL, CSV |
 | `app/src/model.rs` | Saved connections and preferences |
+| `app/src/tunnel.rs` | SSH tunnels through the system `ssh` |
 | `app/src/theme.rs` | Colours, fonts and widgets for both themes |
 | `app/MECHANICS.md` | The exact rules the app follows (paging, filters, editing, fonts) |
 
