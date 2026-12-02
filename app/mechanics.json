@@ -1,7 +1,7 @@
 {
   "version": 1,
   "values": [
-    {"name": "rows per page (default)", "group": "browsing", "value": 1000, "unit": "rows"},
+    {"name": "rows per page (default)", "group": "browsing", "value": 100, "unit": "rows"},
     {"name": "estimated count threshold", "group": "browsing", "value": 100000, "unit": "rows"},
     {"name": "row count method", "group": "browsing", "value": "reltuples estimate, else count(*)"},
     {"name": "filter operator count", "group": "filters", "value": 19},

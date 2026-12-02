@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Rows per page when a connection doesn't set its own limit.
-pub const DEFAULT_ROW_LIMIT: u32 = 1000;
+pub const DEFAULT_ROW_LIMIT: u32 = 100;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tag {

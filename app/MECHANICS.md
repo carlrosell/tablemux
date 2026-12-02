@@ -31,7 +31,7 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 ## Browsing tables
 | Rule | Value |
 |---|---|
-| Rows per page when a connection sets 0 | 1000 |
+| Rows per page when a connection sets 0 | 100 |
 | Page query | `SELECT * FROM "schema"."table" [WHERE …] [ORDER BY …] LIMIT n OFFSET m` |
 | Row count | planner estimate (`reltuples`) for unfiltered tables over 100,000 rows, exact `count(*)` otherwise |
 | Item list | tables, views, materialized views, functions, sequences per schema; system schemas hidden unless asked |

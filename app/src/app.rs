@@ -1008,7 +1008,7 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
                 ui.add_space(4.0);
             }
             form_row(ui, theme, "Rows per page", |ui| {
-                if ui.add(field(&mut form.limit_text, "1000", 90.0)).changed() {
+                if ui.add(field(&mut form.limit_text, &crate::model::DEFAULT_ROW_LIMIT.to_string(), 90.0)).changed() {
                     c.limit_rows = form.limit_text.trim().parse().unwrap_or(0);
                 }
                 ui.add_space(8.0);
@@ -3591,7 +3591,7 @@ fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, 
                     ui.add_space(6.0);
                     egui::Grid::new(("pg", id)).spacing([10.0, 8.0]).show(ui, |ui| {
                         ui.label(RichText::new("Limit").color(theme.muted));
-                        ui.add(field(&mut t.paging_text.0, "1000", 100.0));
+                        ui.add(field(&mut t.paging_text.0, &crate::model::DEFAULT_ROW_LIMIT.to_string(), 100.0));
                         ui.end_row();
                         ui.label(RichText::new("Offset").color(theme.muted));
                         ui.add(field(&mut t.paging_text.1, "0", 100.0));
