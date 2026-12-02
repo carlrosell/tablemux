@@ -85,6 +85,19 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Inserted text | names quoted when needed (`"Mixed Case"`); keywords and built-in functions in the case you typed; functions as `name()` with the cursor inside |
 | Catalog | schemas, relations (5,000), columns (60,000) and functions outside pg_catalog / information_schema, loaded with the item list |
 
+## Query plans
+| Rule | Value |
+|---|---|
+| Explain | ⌘E: `EXPLAIN (FORMAT JSON)` of the statement under the cursor; nothing runs |
+| Analyze | ⌘⇧E: `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, sent as `BEGIN; …; ROLLBACK`, or inside an open transaction as `SAVEPOINT; …; ROLLBACK TO SAVEPOINT` |
+| Statements | one at a time; an EXPLAIN typed in the editor is replaced; SELECT, WITH, INSERT, UPDATE, DELETE, MERGE, VALUES, TABLE, EXECUTE, CREATE … AS, DECLARE |
+| Self time | the step's time minus its children's; under Gather the time per loop, else time × loops |
+| Bar colour | blue under 20% of the total, amber from 20%, red from 50%; the largest step gets a tinted row |
+| Discards warning | rows removed by the filter ≥ 1,000 and ≥ 9× the rows kept (Analyze only) |
+| Estimate warning | actual and estimated rows per loop differ ≥ 10× and the larger is ≥ 100; not for too-high estimates of a step a LIMIT stopped early |
+| Disk warnings | Sort Space Type = Disk; Hash Batches > 1 |
+| Columns | Self time always; Rows from 440 pt; the bar from 360 pt; Estimate (Analyze) from 640 pt |
+
 ## Updates
 | Rule | Value |
 |---|---|

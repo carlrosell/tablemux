@@ -135,6 +135,9 @@ struct QueryTab {
     ac: Option<Autocomplete>,
     /// Testing aid: focus the editor and open the list as if Ctrl+Space was pressed.
     test_force: bool,
+    /// The last plan from Explain, and whether the results panel shows it.
+    plan: Option<crate::plan::Plan>,
+    show_plan: bool,
 }
 
 struct Autocomplete {
@@ -216,6 +219,8 @@ enum Act {
     LoadData(u64),
     LoadStructure(u64),
     Run { tab: u64, statements: Vec<String> },
+    /// Show the plan of the statement under the cursor; `analyze` runs it for real timings.
+    Explain { tab: u64, analyze: bool },
     Commit(u64),
     OpenItem { item: Item, new_tab: bool, view: TableView },
     /// Open `schema.table` filtered to the rows a foreign key links to, from tab `from`.
@@ -380,14 +385,12 @@ impl eframe::App for App {
                     ws.open_item(item, true, v);
                     if !sql_text.is_empty() {
                         let id = ws.new_query(sql_text.clone());
-                        let st = sql::all_statements(sql_text);
-                        ws.apply(ctx, vec![Act::Run { tab: id, statements: st }]);
+                        ws.apply(ctx, vec![test_run(id, sql_text)]);
                     }
                     self.test_open = None;
                 } else if table.is_empty() && ws.status == Status::Ready && !sql_text.is_empty() {
                     let id = ws.new_query(sql_text.clone());
-                    let st = sql::all_statements(sql_text);
-                    ws.apply(ctx, vec![Act::Run { tab: id, statements: st }]);
+                    ws.apply(ctx, vec![test_run(id, sql_text)]);
                     self.test_open = None;
                 }
             }
@@ -419,6 +422,16 @@ thread_local! {
 
 thread_local! {
     static THEME_TOGGLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Testing aid: runs TABLEMUX_TEST_SQL, or explains its first statement when
+/// TABLEMUX_TEST_EXPLAIN is "plan" or "analyze".
+fn test_run(tab: u64, sql_text: &str) -> Act {
+    match std::env::var("TABLEMUX_TEST_EXPLAIN").as_deref() {
+        Ok("plan") => Act::Explain { tab, analyze: false },
+        Ok("analyze") => Act::Explain { tab, analyze: true },
+        _ => Act::Run { tab, statements: sql::all_statements(sql_text) },
+    }
 }
 
 fn request_theme_toggle() {
@@ -1399,6 +1412,7 @@ impl Workspace {
                         q.active_result = first_rows.unwrap_or(results.len().saturating_sub(1));
                         q.results = results;
                         q.error = error;
+                        q.show_plan = false;
                         q.grid.reset();
                     }
                     if refresh {
@@ -1454,6 +1468,18 @@ impl Workspace {
                         q.loading_def = false;
                         match result {
                             Ok(s) => q.sql = s,
+                            Err(e) => q.error = Some(e),
+                        }
+                    }
+                }
+                Resp::Explain { tab, result } => {
+                    if let Some(Tab { kind: TabKind::Query(q), .. }) = self.tab_mut(tab) {
+                        q.running = false;
+                        match result {
+                            Ok(p) => {
+                                q.plan = Some(p);
+                                q.show_plan = true;
+                            }
                             Err(e) => q.error = Some(e),
                         }
                     }
@@ -1540,6 +1566,8 @@ impl Workspace {
                 loading_def: false,
                 ac: None,
                 test_force: false,
+                plan: None,
+                show_plan: false,
             })),
         });
         self.active = Some(self.tabs.len() - 1);
@@ -1680,6 +1708,17 @@ impl Workspace {
                     }
                     self.db.send(Req::Run { tab, statements });
                 }
+                Act::Explain { tab, analyze } => {
+                    let Some(Tab { kind: TabKind::Query(q), .. }) = self.tab_mut(tab) else { continue };
+                    match crate::plan::target_statement(&q.current_statements()) {
+                        Ok(sql) => {
+                            q.running = true;
+                            q.error = None;
+                            self.db.send(Req::Explain { tab, sql, analyze });
+                        }
+                        Err(e) => q.error = Some(e),
+                    }
+                }
                 Act::Commit(id) => self.commit(ctx, id),
                 Act::OpenItem { item, new_tab, view } => self.open_item(item, new_tab, view),
                 Act::CloseTab(i) => {
@@ -1779,6 +1818,15 @@ impl Workspace {
             if let Some(a) = self.active {
                 if let TabKind::Query(q) = &self.tabs[a].kind {
                     acts.push(Act::Run { tab: self.tabs[a].id, statements: q.current_statements() });
+                }
+            }
+        }
+        for (mods, analyze) in [(cmd | Modifiers::SHIFT, true), (cmd, false)] {
+            if sc(mods, Key::E) {
+                if let Some(a) = self.active {
+                    if matches!(self.tabs[a].kind, TabKind::Query(_)) {
+                        acts.push(Act::Explain { tab: self.tabs[a].id, analyze });
+                    }
                 }
             }
         }
@@ -4363,15 +4411,33 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, c
             bar_line_bottom(ui, theme, egui::vec2(12.0, 8.0));
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                // shortcut hints only where every button fits with them
+                let wide = ui.available_width() >= 640.0;
+                // too narrow for every button: Run all stays on ⌘⇧↩
+                let run_all = ui.available_width() >= 400.0;
+                let hint = |h: &'static str| if wide { Some(h) } else { None };
                 ui.add_enabled_ui(!q.running, |ui| {
-                    if button(ui, theme, Kind::Primary, Some(Icon::Play), "Run", Some("⌘↩"))
+                    if button(ui, theme, Kind::Primary, Some(Icon::Play), "Run", hint("⌘↩"))
                         .on_hover_text("Run the statement under the cursor, or the selection")
                         .clicked()
                     {
                         acts.push(Act::Run { tab: id, statements: q.current_statements() });
                     }
-                    if button(ui, theme, Kind::Secondary, None, "Run all", Some("⌘⇧↩")).clicked() {
+                    if run_all && button(ui, theme, Kind::Secondary, None, "Run all", hint("⌘⇧↩")).clicked() {
                         acts.push(Act::Run { tab: id, statements: sql::all_statements(&q.sql) });
+                    }
+                    vsep(ui, theme);
+                    if button(ui, theme, Kind::Secondary, None, "Explain", hint("⌘E"))
+                        .on_hover_text("Show how Postgres would run the statement, without running it")
+                        .clicked()
+                    {
+                        acts.push(Act::Explain { tab: id, analyze: false });
+                    }
+                    if button(ui, theme, Kind::Secondary, None, "Analyze", hint("⌘⇧E"))
+                        .on_hover_text("Run the statement and show where the time went. Its changes are rolled back.")
+                        .clicked()
+                    {
+                        acts.push(Act::Explain { tab: id, analyze: true });
                     }
                 });
                 if q.running {
@@ -4380,11 +4446,15 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, c
                     }
                     ui.add(egui::Spinner::new().size(14.0).color(theme.accent));
                 }
+                // only what fits next to the buttons
+                let room = ui.available_width();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button_sized(ui, theme, Icon::Export, "Export the result as CSV to Downloads", 28.0, false).clicked() {
+                    if room >= 36.0
+                        && icon_button_sized(ui, theme, Icon::Export, "Export the result as CSV to Downloads", 28.0, false).clicked()
+                    {
                         acts.push(Act::ExportCsv(id));
                     }
-                    if button(ui, theme, Kind::Ghost, None, "Clear", None).clicked() {
+                    if room >= 110.0 && button(ui, theme, Kind::Ghost, None, "Clear", None).clicked() {
                         q.sql.clear();
                     }
                 });
@@ -4409,9 +4479,48 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, c
                 .show_inside(ui, |ui| {
                     bar_line_bottom(ui, theme, egui::vec2(12.0, 4.0));
                     ui.horizontal_centered(|ui| {
-                        ui.label(section_label("Results", theme));
+                        if q.plan.is_some() {
+                            let mut v = q.show_plan;
+                            if segmented(ui, theme, &mut v, &[(false, "Results"), (true, "Plan")]) {
+                                q.show_plan = v;
+                            }
+                        } else {
+                            ui.label(section_label("Results", theme));
+                        }
                         ui.add_space(6.0);
-                        if q.results.len() > 1 {
+                        if let (true, Some(plan)) = (q.show_plan, &q.plan) {
+                            // the full summary, or as much of it as fits
+                            let room = ui.available_width();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut parts = Vec::new();
+                                if let Some(t) = plan.execution_ms {
+                                    parts.push(format!("ran in {}", crate::plan::ms(t)));
+                                } else {
+                                    parts.push(format!("cost {}", crate::plan::compact(plan.total().round())));
+                                }
+                                if let Some(t) = plan.planning_ms {
+                                    parts.push(format!("planned in {}", crate::plan::ms(t)));
+                                }
+                                let warn = plan.warning_count();
+                                let char_w = 6.7;
+                                let warn_w = if warn > 0 { 16.0 * char_w } else { 0.0 };
+                                while parts.len() > 1 && (parts.join("  ·  ").chars().count() as f32 * char_w + warn_w) > room {
+                                    parts.pop();
+                                }
+                                let text = parts.join("  ·  ");
+                                if text.chars().count() as f32 * char_w <= room {
+                                    ui.label(RichText::new(text).monospace().size(11.0).color(theme.muted));
+                                }
+                                if warn > 0 && ui.available_width() >= warn_w {
+                                    ui.label(
+                                        RichText::new(format!("{warn} warning{}  ·", if warn == 1 { "" } else { "s" }))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(theme.warning),
+                                    );
+                                }
+                            });
+                        } else if q.results.len() > 1 {
                             let mut sel = q.active_result;
                             let labels: Vec<String> = q
                                 .results
@@ -4425,7 +4534,7 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, c
                                 q.grid.reset();
                             }
                         }
-                        if let Some(res) = q.results.get(q.active_result.min(q.results.len().saturating_sub(1))) {
+                        if let Some(res) = q.results.get(q.active_result.min(q.results.len().saturating_sub(1))).filter(|_| !q.show_plan) {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let msg = if res.has_rows() {
                                     format!("{} row{}  ·  {} ms", group(res.rows.len() as i64), if res.rows.len() == 1 { "" } else { "s" }, res.elapsed_ms)
@@ -4448,6 +4557,13 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, c
                         error_box(ui, theme, e);
                     });
                 });
+            }
+            if let (true, Some(plan)) = (q.show_plan, &q.plan) {
+                if q.error.is_some() {
+                    ui.add_space(10.0);
+                }
+                crate::plan::show(ui, theme, plan, id);
+                return;
             }
             if q.results.is_empty() {
                 if q.error.is_none() {

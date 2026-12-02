@@ -42,6 +42,11 @@ ships as a single ~3.5 MB download.
 - **SQL editor:** syntax highlighting, autocomplete for tables, columns (also through
   aliases such as `c.`), schemas, functions and keywords, run the current statement or
   the whole script, and get one result tab per statement.
+- **Query plans:** **Explain** shows how Postgres will run a statement as a tree of
+  steps; **Analyze** runs it and shows each step's real rows and share of the time, with
+  the slowest step highlighted and warnings for filters that discard most rows, row
+  estimates that are far off, and sorts or hashes that spill to disk. Analyze rolls
+  back the statement's changes, also inside a transaction you opened.
 - **Extras:** row detail panel, query history, statement console, CSV export to your Downloads folder,
   quick open (⌘P), and dark and light themes.
 
@@ -74,6 +79,8 @@ and earlier need updating by hand once.
 | ⌘T | New SQL query |
 | ⌘↵ | Run current statement or selection |
 | ⌘⇧↵ | Run all statements |
+| ⌘E | Explain the current statement (without running it) |
+| ⌘⇧E | Analyze: run it and show real timings, then roll back |
 | ⌃Space | Show autocomplete; ↑↓ to choose, Tab or ↩ to insert, Esc to close |
 | ⌘S | Save pending changes |
 | ⌘-click / ⇧-click | Add a row to the selection / select a range |

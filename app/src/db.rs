@@ -126,6 +126,9 @@ pub enum Req {
     Databases,
     /// Names for the SQL editor's autocomplete; `schema` is the current schema.
     Catalog { schema: String },
+    /// The plan for one statement. With `analyze` the statement runs, inside a
+    /// transaction (or savepoint) that is rolled back.
+    Explain { tab: u64, sql: String, analyze: bool },
 }
 
 pub enum Resp {
@@ -140,6 +143,7 @@ pub enum Resp {
     FunctionDef { tab: u64, result: Result<String, String> },
     Databases(Result<Vec<String>, String>),
     Catalog(Result<crate::complete::Catalog, String>),
+    Explain { tab: u64, result: Result<crate::plan::Plan, String> },
     /// Every statement sent to the server, for the console.
     Log { sql: String, ms: u128, ok: bool },
 }
@@ -393,6 +397,17 @@ fn simple(client: &mut Client, sql: &str) -> Result<Vec<QueryResult>, String> {
     Ok(out)
 }
 
+/// The plan from an EXPLAIN (FORMAT JSON) among the results of a statement list.
+fn plan_from(results: &[QueryResult], analyzed: bool) -> Result<crate::plan::Plan, String> {
+    let json = results
+        .iter()
+        .find(|r| r.has_rows())
+        .and_then(|r| r.rows.first())
+        .and_then(|row| row.first().cloned().flatten())
+        .ok_or("The server returned no plan.")?;
+    crate::plan::Plan::parse(&json, analyzed)
+}
+
 struct Worker {
     conn: Connection,
     client: Client,
@@ -488,6 +503,7 @@ impl Worker {
                 Resp::Items { schema, items }
             }
             Req::Catalog { schema } => Resp::Catalog(self.catalog(schema)),
+            Req::Explain { tab, sql, analyze } => Resp::Explain { tab, result: self.explain(&sql, analyze) },
             Req::Data { tab, req } => Resp::Data { tab, result: self.data(req) },
             Req::Structure { tab, schema, table } => Resp::Structure { tab, result: self.structure(&schema, &table) },
             Req::Run { tab, statements } => {
@@ -548,6 +564,38 @@ impl Worker {
                 self.one("SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate ORDER BY datname")
                     .map(|r| r.rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect()),
             ),
+        }
+    }
+
+    fn explain(&mut self, sql: &str, analyze: bool) -> Result<crate::plan::Plan, String> {
+        if !analyze {
+            let r = self.q(&format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+            return plan_from(&r, false);
+        }
+        // ANALYZE runs the statement, so its changes are undone. Each attempt is one
+        // string, so the reconnect-and-retry in q() can never run it unwrapped.
+        let ex = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}");
+        let in_block = match self.client.simple_query("SAVEPOINT tablemux_explain; RELEASE SAVEPOINT tablemux_explain") {
+            Ok(_) => true,
+            Err(e) if e.code() == Some(&postgres::error::SqlState::NO_ACTIVE_SQL_TRANSACTION) => false,
+            // a dropped connection: q() opens a new one, which is never inside a transaction
+            Err(_) if self.client.is_closed() => false,
+            Err(e) => return Err(fmt_err(e)),
+        };
+        if in_block {
+            // keep the transaction the editor opened, and roll back only to the savepoint
+            let undo = "ROLLBACK TO SAVEPOINT tablemux_explain; RELEASE SAVEPOINT tablemux_explain";
+            let r = self.q(&format!("SAVEPOINT tablemux_explain; {ex}; {undo}"));
+            if r.is_err() {
+                let _ = simple(&mut self.client, undo);
+            }
+            plan_from(&r?, true)
+        } else {
+            let r = self.q(&format!("BEGIN; {ex}; ROLLBACK"));
+            if r.is_err() {
+                let _ = simple(&mut self.client, "ROLLBACK");
+            }
+            plan_from(&r?, true)
         }
     }
 
@@ -828,6 +876,48 @@ mod live_tests {
                 r => return r,
             }
         }
+    }
+
+    #[test]
+    fn live_explain_rolls_back() {
+        let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        assert!(matches!(wait(&h), Resp::Connected { .. }));
+        let mut run = |h: &mut DbHandle, st: &str| {
+            h.send(Req::Run { tab: 1, statements: vec![st.into()] });
+            match wait(h) {
+                Resp::Run { results, error: None, .. } => results.into_iter().find(|r| r.has_rows()).and_then(|r| r.rows[0][0].clone()),
+                Resp::Run { error, .. } => panic!("{st}: {error:?}"),
+                _ => panic!(),
+            }
+        };
+        run(&mut h, "DROP TABLE IF EXISTS tc_explain");
+        run(&mut h, "CREATE TABLE tc_explain AS SELECT g AS n FROM generate_series(1, 5000) g");
+        let explain = |h: &mut DbHandle, sql: &str, analyze: bool| {
+            h.send(Req::Explain { tab: 1, sql: sql.into(), analyze });
+            match wait(h) {
+                Resp::Explain { result, .. } => result,
+                _ => panic!(),
+            }
+        };
+        // outside a transaction
+        let p = explain(&mut h, "DELETE FROM tc_explain WHERE n > 10", true).unwrap();
+        assert!(p.analyzed && p.execution_ms.is_some());
+        assert_eq!(p.nodes[0].title, "Delete");
+        assert_eq!(p.nodes[1].rows, Some(4990.0));
+        assert_eq!(run(&mut h, "SELECT count(*) FROM tc_explain").as_deref(), Some("5000"));
+        // inside one: only the explained statement is undone, and the transaction goes on
+        run(&mut h, "BEGIN");
+        run(&mut h, "DELETE FROM tc_explain WHERE n = 1");
+        explain(&mut h, "DELETE FROM tc_explain", true).unwrap();
+        assert!(explain(&mut h, "SELECT 1/0", true).unwrap_err().contains("division by zero"));
+        assert_eq!(run(&mut h, "SELECT count(*) FROM tc_explain").as_deref(), Some("4999"));
+        run(&mut h, "ROLLBACK");
+        assert_eq!(run(&mut h, "SELECT count(*) FROM tc_explain").as_deref(), Some("5000"));
+        // a plain EXPLAIN doesn't run anything and has no timings
+        let p = explain(&mut h, "SELECT * FROM tc_explain WHERE n = 3", false).unwrap();
+        assert!(!p.analyzed && p.nodes[0].rows.is_none() && p.nodes[0].title.contains("Seq Scan"));
+        run(&mut h, "DROP TABLE tc_explain");
     }
 
     #[test]
