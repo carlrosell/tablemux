@@ -748,15 +748,23 @@ fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
         .inner_margin(Margin { left: 16, right: 14, top: 12, bottom: 12 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // The row is as tall as its tallest part was last frame (the icon at least), so the
+            // icon, the text and the buttons all centre on the same line.
+            let h_id = ui.id().with("update-banner-h");
+            let last_text_h = ui.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(30.0);
+            let h = last_text_h.max(30.0);
+            // A column of text starts at the top of the row, so a short one is moved down.
+            let pad = ((h - last_text_h) / 2.0).max(0.0);
+            let row = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), Layout::left_to_right(Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 15.0, alpha(edge, 40));
                 paint_icon(ui.painter(), r.shrink(8.0), if failed { Icon::Close } else { Icon::Refresh }, edge);
                 ui.add_space(6.0);
                 // leave room for the buttons on the right; long messages wrap
                 let text_w = (ui.available_width() - 560.0).max(260.0);
-                ui.vertical(|ui| {
+                let text_h = ui.vertical(|ui| {
                     ui.set_max_width(text_w);
+                    ui.add_space(pad);
                     ui.label(RichText::new(&title).size(13.5).strong().color(theme.text));
                     if !detail.is_empty() {
                         ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(theme.muted)).wrap());
@@ -767,7 +775,11 @@ fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
                         ui.add_space(4.0);
                         ui.add(egui::ProgressBar::new(frac).desired_width(260.0).desired_height(6.0).fill(theme.accent));
                     }
-                });
+                })
+                .response
+                .rect
+                .height()
+                    - pad;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let page = match &up.state {
@@ -804,7 +816,13 @@ fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
                         }
                     }
                 });
+                text_h
             });
+            let text_h = row.inner;
+            if (text_h - last_text_h).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(h_id, text_h));
+                ui.ctx().request_repaint();
+            }
         });
     ui.add_space(14.0);
     if dismiss {

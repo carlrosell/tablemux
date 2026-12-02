@@ -68,10 +68,12 @@ impl Updater {
         let (tx, rx) = channel();
         let auto = crate::model::pref_bool("check_updates", true);
         let mut u = Updater { state: State::Idle, auto, tx, rx };
-        let test = std::env::var("TABLEMUX_TEST_UPDATE").is_ok();
+        // Testing aid: TABLEMUX_TEST_UPDATE=check|install checks at start; "manual" checks as
+        // if "Check for updates" was clicked, so "up to date" shows too.
+        let test = std::env::var("TABLEMUX_TEST_UPDATE").ok();
         let last = crate::model::pref_u64("last_update_check").unwrap_or(0);
-        if test || (auto && cfg!(target_os = "macos") && now().saturating_sub(last) >= CHECK_EVERY_SECS) {
-            u.check(ctx, false);
+        if test.is_some() || (auto && cfg!(target_os = "macos") && now().saturating_sub(last) >= CHECK_EVERY_SECS) {
+            u.check(ctx, test.as_deref() == Some("manual"));
         }
         u
     }
