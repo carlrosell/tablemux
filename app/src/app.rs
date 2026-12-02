@@ -3537,7 +3537,11 @@ fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, 
             Some(n) => format!(" of {}", group(n)),
             None => String::new(),
         };
-        let text = format!("{}–{}{}", group(first as i64), group(last as i64), total);
+        let text = if t.result.rows.is_empty() && t.offset == 0 {
+            "0 rows".to_string()
+        } else {
+            format!("{}–{}{}", group(first as i64), group(last as i64), total)
+        };
         let g = ui.painter().layout_no_wrap(text, egui::FontId::monospace(11.5), theme.muted);
         let (pr, presp) = ui.allocate_exact_size(egui::vec2(g.size().x + 16.0, 28.0), Sense::click());
         if presp.hovered() {
@@ -3763,6 +3767,7 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                 }
             })
             .collect();
+        let body = ui.available_rect_before_wrap();
         let grid = Grid {
             id: &format!("table-grid-{id}"),
             columns: &columns,
@@ -3835,11 +3840,26 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                 GridEvent::Activate(_) | GridEvent::RowMenu { .. } => {}
             }
         }
+        // The grid fills the panel, so the empty state is painted over its body.
         if t.result.rows.is_empty() && t.new_rows.is_empty() && !t.loading && t.error.is_none() {
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(if t.applied_where.is_empty() { "This table is empty" } else { "No rows match these filters" }).color(theme.muted));
-            });
+            let (title, hint) = if t.offset > 0 {
+                ("No more rows", "This page is past the last row. Go back with ‹.")
+            } else if !t.applied_where.is_empty() {
+                ("No rows match these filters", "Change the filters, or Clear them to see every row.")
+            } else if t.kind.editable() {
+                ("This table is empty", "Add a row with + Row below.")
+            } else {
+                ("No rows", "")
+            };
+            let below_header = body.top() + theme.row_height + 8.0;
+            let c = egui::pos2(body.center().x, below_header + ((body.bottom() - below_header) * 0.3).clamp(60.0, 180.0));
+            let p = ui.painter();
+            p.circle_filled(c, 22.0, theme.hover);
+            paint_icon(p, egui::Rect::from_center_size(c, Vec2::splat(18.0)), Icon::Table, theme.faint);
+            p.text(c + egui::vec2(0.0, 40.0), Align2::CENTER_CENTER, title, egui::FontId::proportional(14.0), theme.muted);
+            if !hint.is_empty() {
+                p.text(c + egui::vec2(0.0, 62.0), Align2::CENTER_CENTER, hint, egui::FontId::proportional(12.0), theme.faint);
+            }
         }
     });
 }
