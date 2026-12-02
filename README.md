@@ -1,0 +1,111 @@
+<p align="center">
+  <img src="app/assets/tablemux-wordmark-dark.png" alt="TableMux" width="480">
+</p>
+
+<p align="center">
+  A fast, native PostgreSQL client for Apple Silicon Macs.
+</p>
+
+<p align="center">
+  <a href="https://github.com/carlrosell/tablemux/releases/latest"><strong>Download the latest release</strong></a>
+</p>
+
+---
+
+TableMux is a small desktop app for browsing, editing and querying PostgreSQL
+databases. It's written in Rust with [egui](https://github.com/emilk/egui) and
+ships as a single ~3.5 MB download.
+
+## Features
+
+- **Connections:** save connections with a name, colour and tag (local, development,
+  testing, staging, production), or paste a `postgres://` URL to fill the form.
+  Supports SSL (disable / preferred / required) and startup commands that run right
+  after connecting.
+- **Browse and edit data:** page through tables and views, sort, and filter with
+  operators from `=` and `IN` to `ILIKE`, `BETWEEN` and raw SQL. Edits, new rows and
+  deletes are held until you save them together with ⌘S in one transaction.
+- **Table structure:** columns, types, defaults, primary and foreign keys, indexes,
+  constraints and triggers.
+- **SQL editor:** syntax highlighting, run the current statement or the whole script,
+  and get one result tab per statement.
+- **Extras:** row detail panel, query history, statement console, CSV export to your Downloads folder,
+  quick open (⌘P), and dark and light themes.
+
+## Install
+
+Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
+
+1. Download `TableMux-<version>-macos-arm64.zip` from the
+   [latest release](https://github.com/carlrosell/tablemux/releases/latest) and
+   double-click it.
+2. Drag **TableMux** into your Applications folder and open it.
+3. The app isn't notarized, so the first launch is blocked. Open
+   **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+   After that it opens normally.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| ⌘P | Open anything (tables, views, functions) |
+| ⌘T | New SQL query |
+| ⌘↵ | Run current statement or selection |
+| ⌘⇧↵ | Run all statements |
+| ⌘S | Save pending changes |
+| ⌘R | Refresh |
+| ⌘F | Show or hide filters |
+| ⌘K | Switch database |
+| ⌃⌘[ / ⌃⌘] | Show data / structure |
+| ⌘⇧C | Show or hide the console (log of statements run) |
+| ⌃Tab | Next tab |
+| ⌘W | Close tab |
+
+## Where your data lives
+
+Connections and preferences are stored only on your Mac, in
+`~/Library/Application Support/TableMux/`. Saved passwords go in
+`connections.json` in that folder, readable only by your user account (mode `600`),
+not in the macOS Keychain. Choose **Ask every time** in a connection's password
+setting if you'd rather not store one.
+
+## Build from source
+
+You need [Rust](https://rustup.rs). The pinned toolchain in
+`app/rust-toolchain.toml` installs automatically on the first build.
+
+```sh
+cd app
+cargo run --release
+```
+
+To build the distributable app bundle and zip:
+
+```sh
+cd app
+./package-macos.sh
+# → dist/TableMux.app
+# → dist/TableMux-<version>-macos-arm64.zip
+```
+
+The script reads the version from `app/Cargo.toml`, builds for
+`aarch64-apple-darwin`, generates the icon set and signs the bundle ad hoc.
+
+## Project layout
+
+| Path | What's there |
+|---|---|
+| `app/src/app.rs` | UI: connections, workspace, tabs, dialogs, shortcuts |
+| `app/src/db.rs` | PostgreSQL connection, catalog queries, paging and saving |
+| `app/src/grid.rs` | The data grid |
+| `app/src/sql.rs` | Statement splitting, highlighting, filter SQL, CSV |
+| `app/src/model.rs` | Saved connections and preferences |
+| `app/src/theme.rs` | Colours, fonts and widgets for both themes |
+| `app/MECHANICS.md` | The exact rules the app follows (paging, filters, editing, fonts) |
+
+## Limitations
+
+- Only Apple Silicon Macs get a prebuilt app.
+- Table structure is read-only.
+- Rows can only be edited or deleted in tables with a primary key.
+- SSL modes `verify-ca` and `verify-full` aren't supported yet.
