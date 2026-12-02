@@ -1,6 +1,7 @@
 mod app;
 mod db;
 mod grid;
+mod icon;
 mod model;
 mod sql;
 mod theme;
@@ -17,6 +18,14 @@ fn test_size() -> Option<[f32; 2]> {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // Packaging aid: `--export-icon <file.png>` writes the 1024 px app icon and exits.
+    if let Some(path) = args.iter().position(|a| a == "--export-icon").and_then(|i| args.get(i + 1)) {
+        if let Err(e) = icon::write_png(std::path::Path::new(path), 1024) {
+            eprintln!("could not write icon: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let shot = args
         .iter()
         .position(|a| a == "--screenshot")
