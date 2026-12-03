@@ -50,6 +50,10 @@ ships as a single ~3.5 MB download.
 - **Export to CSV:** a table exports every row that matches its filters, in its sort
   order, streamed straight to a file in Downloads, so millions of rows are fine. Progress
   and a Stop button show while it runs. A query exports its result.
+- **Server activity:** a live list of every session on the server, refreshed every two
+  seconds on a connection of its own: who is running what, for how long, and which
+  session is blocking which. Cancel a running query or kill a session (after a
+  confirmation) from the row.
 - **Query history:** every query you run is kept per connection, also after you quit,
   grouped by day. Search it, double-click one to open it in a new query, or remove it.
 - **Extras:** row detail panel, statement console, quick open (⌘P), and dark and light

@@ -108,6 +108,22 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Open | double-click, or right-click: Open in new query, Copy SQL, Remove from history |
 | Clear… | asks first; forgets the whole connection's history. Removing a connection deletes its history |
 
+## Server activity
+| Rule | Value |
+|---|---|
+| Open | the pulse icon in the toolbar; one tab per window |
+| Connection | its own, opened with the tab and closed with it, so it works while another tab's query hangs |
+| Lists | client sessions and autovacuum workers from `pg_stat_activity`, on every database of the server, without its own |
+| Refresh | every 2 s while the tab is shown; pause, resume or ⌘R |
+| Active | hides idle sessions; All shows them |
+| Order | sessions in a lock chain (blocked or blocking) first, then running, idle in transaction and idle; longest first |
+| Time | running query; open transaction when idle in transaction; time idle otherwise |
+| Status | Blocked by pid (red), Blocking N (amber), Idle in transaction (amber), Waiting · event, Running, Idle |
+| Cancel | `pg_cancel_backend(pid)`: stops the running query, the session stays connected |
+| Kill | asks first, then `pg_terminate_backend(pid)`: closes the session and rolls back its transaction |
+| Permission | other users' sessions need superuser or `pg_signal_backend`; their query text may read `<insufficient privilege>` |
+| Row details | every field of the selected session |
+
 ## Query plans
 | Rule | Value |
 |---|---|

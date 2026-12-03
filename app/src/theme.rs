@@ -321,6 +321,8 @@ pub enum Icon {
     Link,
     More,
     ArrowRight,
+    /// A pulse line, for server activity.
+    Activity,
 }
 
 /// Line icons drawn with the painter, so they never depend on a font having a symbol.
@@ -428,6 +430,10 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::ChevronRight => {
             line(pt(-0.12, -0.3), pt(0.15, 0.0));
             line(pt(0.15, 0.0), pt(-0.12, 0.3));
+        }
+        Icon::Activity => {
+            let pts = [pt(-0.42, 0.04), pt(-0.18, 0.04), pt(-0.06, -0.3), pt(0.1, 0.34), pt(0.22, 0.04), pt(0.42, 0.04)];
+            p.add(egui::Shape::line(pts.to_vec(), st));
         }
         Icon::ArrowRight => {
             line(pt(-0.3, 0.0), pt(0.28, 0.0));

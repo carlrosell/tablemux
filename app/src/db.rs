@@ -131,6 +131,82 @@ pub enum Req {
     Explain { tab: u64, sql: String, analyze: bool },
     /// Streams every row of `select` to a CSV file with COPY, so the rows never sit in memory.
     Export { tab: u64, select: String, path: std::path::PathBuf },
+    /// The sessions connected to the server (pg_stat_activity), without this one.
+    Activity,
+    /// Cancel a session's running query, or with `terminate` end the session.
+    Signal { pid: i32, terminate: bool },
+}
+
+/// One connection to the server, from pg_stat_activity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub pid: i32,
+    pub user: String,
+    pub database: String,
+    pub application: String,
+    /// Client address, "socket" for a Unix socket, empty when unknown.
+    pub client: String,
+    /// active, idle, idle in transaction, idle in transaction (aborted), …
+    pub state: String,
+    /// "Lock: relation" and so on; empty when not waiting.
+    pub wait: String,
+    /// Seconds since the current (or last) query started.
+    pub query_secs: Option<f64>,
+    /// Seconds since the open transaction started.
+    pub xact_secs: Option<f64>,
+    /// Seconds since the state last changed.
+    pub state_secs: Option<f64>,
+    /// Sessions this one waits for.
+    pub blocked_by: Vec<i32>,
+    pub query: String,
+    /// "client backend" or "autovacuum worker".
+    pub backend: String,
+}
+
+impl Session {
+    /// Seconds to show: the running query, the open transaction, or the time idle.
+    pub fn secs(&self) -> Option<f64> {
+        match self.state.as_str() {
+            "active" => self.query_secs,
+            s if s.starts_with("idle in transaction") => self.xact_secs,
+            _ => self.state_secs,
+        }
+    }
+}
+
+const ACTIVITY_SQL: &str = "SELECT pid::text, coalesce(usename, ''), coalesce(datname, ''), coalesce(application_name, ''), \
+     coalesce(host(client_addr), CASE WHEN client_port = -1 THEN 'socket' ELSE '' END), coalesce(state, ''), \
+     coalesce(wait_event_type || ': ' || wait_event, ''), \
+     extract(epoch FROM clock_timestamp() - query_start)::float8::text, \
+     extract(epoch FROM clock_timestamp() - xact_start)::float8::text, \
+     extract(epoch FROM clock_timestamp() - state_change)::float8::text, \
+     array_to_string(pg_blocking_pids(pid), ','), coalesce(query, ''), coalesce(backend_type, '') \
+     FROM pg_catalog.pg_stat_activity \
+     WHERE pid <> pg_backend_pid() AND backend_type IN ('client backend', 'autovacuum worker')";
+
+fn sessions_from(r: QueryResult) -> Vec<Session> {
+    r.rows
+        .into_iter()
+        .filter_map(|row| {
+            let t = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+            let f = |i: usize| row.get(i).cloned().flatten().and_then(|v| v.parse::<f64>().ok()).map(|v| v.max(0.0));
+            Some(Session {
+                pid: t(0).parse().ok()?,
+                user: t(1),
+                database: t(2),
+                application: t(3),
+                client: t(4),
+                state: t(5),
+                wait: t(6),
+                query_secs: f(7),
+                xact_secs: f(8),
+                state_secs: f(9),
+                blocked_by: t(10).split(',').filter_map(|p| p.trim().parse().ok()).collect(),
+                query: t(11),
+                backend: t(12),
+            })
+        })
+        .collect()
 }
 
 pub enum Resp {
@@ -150,6 +226,9 @@ pub enum Resp {
     ExportProgress { tab: u64, rows: u64, bytes: u64 },
     /// The file and its number of rows.
     Export { tab: u64, result: Result<(std::path::PathBuf, u64), String> },
+    Activity(Result<Vec<Session>, String>),
+    /// `Ok(false)`: the session had already gone (or had nothing to cancel).
+    Signal { pid: i32, terminate: bool, result: Result<bool, String> },
     /// Every statement sent to the server, for the console.
     Log { sql: String, ms: u128, ok: bool },
 }
@@ -542,6 +621,14 @@ impl Worker {
             }
             Req::Catalog { schema } => Resp::Catalog(self.catalog(schema)),
             Req::Explain { tab, sql, analyze } => Resp::Explain { tab, result: self.explain(&sql, analyze) },
+            Req::Activity => Resp::Activity(self.one(ACTIVITY_SQL).map(sessions_from)),
+            Req::Signal { pid, terminate } => {
+                let f = if terminate { "pg_terminate_backend" } else { "pg_cancel_backend" };
+                let result = self.one(&format!("SELECT pg_catalog.{f}({pid})")).map(|r| {
+                    r.rows.first().and_then(|row| row.first().cloned().flatten()).as_deref() == Some("t")
+                });
+                Resp::Signal { pid, terminate, result }
+            }
             Req::Export { tab, select, path } => {
                 if let Ok(mut g) = self.exporting.lock() {
                     *g = Some(path.clone());
@@ -997,6 +1084,72 @@ mod live_tests {
                 r => return r,
             }
         }
+    }
+
+    #[test]
+    fn live_activity_finds_blockers_and_stops_them() {
+        let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
+        let c = Connection::from_url(&url).unwrap();
+        let (mut setup, _) = connect(&c, None).unwrap();
+        setup.batch_execute("DROP TABLE IF EXISTS tc_activity; CREATE TABLE tc_activity (id int PRIMARY KEY, n int); INSERT INTO tc_activity VALUES (1, 0)").unwrap();
+        // a holds the row lock and sits idle in its transaction; b waits for it
+        let (mut a, _) = connect(&c, None).unwrap();
+        a.batch_execute("SET application_name = 'tc-holder'; BEGIN; UPDATE tc_activity SET n = 1 WHERE id = 1").unwrap();
+        let a_pid: i32 = setup.query_one("SELECT pid FROM pg_stat_activity WHERE application_name = 'tc-holder'", &[]).unwrap().get(0);
+        let c2 = c.clone();
+        let waiter = std::thread::spawn(move || {
+            let (mut b, _) = connect(&c2, None).unwrap();
+            b.batch_execute("SET application_name = 'tc-waiter'").unwrap();
+            b.batch_execute("UPDATE tc_activity SET n = 2 WHERE id = 1").map_err(|e| fmt_err(e))
+        });
+
+        let mut h = DbHandle::open(c.clone(), egui::Context::default());
+        assert!(matches!(wait(&h), Resp::Connected { .. }));
+        let find = |h: &mut DbHandle| -> Vec<Session> {
+            h.send(Req::Activity);
+            match wait(h) {
+                Resp::Activity(r) => r.unwrap(),
+                _ => panic!("expected sessions"),
+            }
+        };
+        let (holder, waiting) = (0..50)
+            .find_map(|_| {
+                let list = find(&mut h);
+                let w = list.iter().find(|s| s.application == "tc-waiter" && !s.blocked_by.is_empty()).cloned();
+                let a = list.iter().find(|s| s.pid == a_pid).cloned();
+                if w.is_none() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Some((a?, w?))
+            })
+            .expect("the waiter shows up as blocked");
+        assert_eq!(waiting.blocked_by, vec![a_pid]);
+        assert_eq!(waiting.state, "active");
+        assert!(waiting.wait.starts_with("Lock"), "{}", waiting.wait);
+        assert!(waiting.query.contains("SET n = 2"));
+        assert_eq!(holder.state, "idle in transaction");
+        assert!(holder.xact_secs.is_some());
+
+        h.send(Req::Signal { pid: waiting.pid, terminate: false });
+        assert!(matches!(wait(&h), Resp::Signal { result: Ok(true), terminate: false, .. }));
+        let e = waiter.join().unwrap().unwrap_err();
+        assert!(e.contains("cancel"), "{e}");
+
+        h.send(Req::Signal { pid: a_pid, terminate: true });
+        assert!(matches!(wait(&h), Resp::Signal { result: Ok(true), terminate: true, .. }));
+        assert!(a.batch_execute("SELECT 1").is_err(), "the holder's connection is closed");
+        // ending a session is asynchronous: it leaves the list shortly after
+        assert!((0..30).any(|_| {
+            let gone = find(&mut h).iter().all(|s| s.pid != a_pid);
+            if !gone {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            gone
+        }));
+
+        h.send(Req::Signal { pid: 999_999, terminate: false });
+        assert!(matches!(wait(&h), Resp::Signal { result: Ok(false), .. }));
+        setup.batch_execute("DROP TABLE tc_activity").unwrap();
     }
 
     #[test]

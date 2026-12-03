@@ -1,5 +1,6 @@
 //! The window: connection list, connection form and the workspace.
 
+use crate::activity::{self, ActivityTab};
 use crate::complete::{self, Catalog};
 use crate::db::{self, DataRequest, DbHandle, ForeignKey, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
@@ -155,6 +156,7 @@ struct Autocomplete {
 enum TabKind {
     Table(Box<TableTab>),
     Query(Box<QueryTab>),
+    Activity(Box<ActivityTab>),
 }
 
 struct Tab {
@@ -167,6 +169,7 @@ impl Tab {
         match &self.kind {
             TabKind::Table(t) => t.name.clone(),
             TabKind::Query(q) => q.title.clone(),
+            TabKind::Activity(_) => "Server activity".into(),
         }
     }
 }
@@ -181,6 +184,8 @@ enum Dialog {
     Preview { sql: String },
     Databases { list: Option<Vec<String>>, filter: String },
     ClearHistory,
+    /// Confirm ending a session from the activity tab `tab`.
+    Kill { tab: u64, session: db::Session },
     OpenAnything { filter: String },
 }
 
@@ -243,6 +248,8 @@ enum Act {
     ExportCsv(u64),
     Leave,
     Databases,
+    /// Open (or show) the Server activity tab.
+    Activity,
     UseDatabase(String),
     Copy(String),
 }
@@ -275,6 +282,17 @@ impl App {
                 let mut w = Workspace::new(c, &cc.egui_ctx);
                 // TABLEMUX_TEST_HISTORY=1 shows the History panel; other text searches it,
                 // and "clear" opens the Clear history dialog
+                // TABLEMUX_TEST_ACTIVITY=1 opens Server activity; "all" also lists idle
+                // sessions, "kill" asks to kill a blocking one
+                if let Ok(v) = std::env::var("TABLEMUX_TEST_ACTIVITY") {
+                    let mut t = ActivityTab::new(w.conn.clone(), &cc.egui_ctx);
+                    if v == "all" || v == "kill" {
+                        t.show = activity::Show::All;
+                    }
+                    w.tabs.push(Tab { id: w.next_id, kind: TabKind::Activity(Box::new(t)) });
+                    w.next_id += 1;
+                    w.active = Some(w.tabs.len() - 1);
+                }
                 if let Ok(v) = std::env::var("TABLEMUX_TEST_HISTORY") {
                     w.side_mode = SideMode::History;
                     match v.as_str() {
@@ -1360,6 +1378,23 @@ impl Workspace {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // activity tabs have connections of their own
+        let mut out = Vec::new();
+        let mut kill = None;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if let TabKind::Activity(t) = &mut tab.kind {
+                t.tick(ctx, self.active == Some(i), &mut out);
+                kill = kill.or_else(|| test_kill(t, tab.id));
+            }
+        }
+        if kill.is_some() && self.dialog.is_none() {
+            self.dialog = kill;
+        }
+        for a in out {
+            if let activity::Action::Toast(m, e) = a {
+                self.toast(ctx, m, e);
+            }
+        }
         while let Ok(resp) = self.db.rx.try_recv() {
             if !matches!(resp, Resp::Log { .. } | Resp::ExportProgress { .. }) {
                 self.db.pending = self.db.pending.saturating_sub(1);
@@ -1371,6 +1406,7 @@ impl Workspace {
                     self.db.send(Req::Schemas { show_system: self.conn.show_system_schemas });
                 }
                 Resp::ConnectFailed(e) => self.status = Status::Failed(e),
+                Resp::Activity(_) | Resp::Signal { .. } => {}
                 Resp::Log { sql, ms, ok } => {
                     self.log.push(LogLine { sql, ms, ok });
                     if self.log.len() > 2000 {
@@ -1879,6 +1915,17 @@ impl Workspace {
                     ctx.copy_text(s);
                     self.toast(ctx, "Copied", false);
                 }
+                Act::Activity => {
+                    if let Some(i) = self.tabs.iter().position(|t| matches!(t.kind, TabKind::Activity(_))) {
+                        self.active = Some(i);
+                    } else {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        let tab = ActivityTab::new(self.conn.clone(), ctx);
+                        self.tabs.push(Tab { id, kind: TabKind::Activity(Box::new(tab)) });
+                        self.active = Some(self.tabs.len() - 1);
+                    }
+                }
             }
         }
     }
@@ -1889,6 +1936,7 @@ impl Workspace {
         let (name, res) = match &tab.kind {
             TabKind::Table(t) => (t.name.clone(), &t.result),
             TabKind::Query(q) => (q.title.replace(' ', "_"), q.results.get(q.active_result).ok_or("No result to export")?),
+            TabKind::Activity(_) => return Err("There's no result to export".into()),
         };
         if !res.has_rows() {
             return Err("There's no result to export".into());
@@ -2130,6 +2178,11 @@ impl Workspace {
                     match &mut self.tabs[a].kind {
                         TabKind::Table(t) => draw_table_tab(ui, theme, t, id, items, &mut acts),
                         TabKind::Query(q) => draw_query_tab(ui, theme, q, id, &self.catalog, &mut acts),
+                        TabKind::Activity(t) => {
+                            let mut out = Vec::new();
+                            activity::draw(ui, theme, t, &self.conn.database_or_default(), &mut out);
+                            acts.extend(out.into_iter().map(|a| activity_act(id, a)));
+                        }
                     }
                 }
             }
@@ -2162,8 +2215,10 @@ impl Workspace {
                     if icon_button(ui, theme, Icon::Refresh, "Refresh  ⌘R").clicked() {
                         acts.push(Act::RefreshItems);
                         if let Some(a) = self.active {
-                            if let TabKind::Table(_) = self.tabs[a].kind {
-                                acts.push(Act::LoadData(self.tabs[a].id));
+                            match &mut self.tabs[a].kind {
+                                TabKind::Table(_) => acts.push(Act::LoadData(self.tabs[a].id)),
+                                TabKind::Activity(t) => t.refresh(),
+                                TabKind::Query(_) => {}
                             }
                         }
                     }
@@ -2175,6 +2230,9 @@ impl Workspace {
                     }
                     if icon_button(ui, theme, Icon::Search, "Open anything  ⌘P").clicked() {
                         self.dialog = Some(Dialog::OpenAnything { filter: String::new() });
+                    }
+                    if icon_button(ui, theme, Icon::Activity, "Server activity").clicked() {
+                        acts.push(Act::Activity);
                     }
                     if self.db.pending > 0 && icon_button(ui, theme, Icon::Stop, "Cancel running queries").clicked() {
                         acts.push(Act::Cancel);
@@ -2235,6 +2293,10 @@ impl Workspace {
                     Some(TabKind::Query(q)) => {
                         sep(&mut job);
                         seg(&mut job, &q.title, theme.text, true);
+                    }
+                    Some(TabKind::Activity(_)) => {
+                        sep(&mut job);
+                        seg(&mut job, "Server activity", theme.text, true);
                     }
                     None => {
                         if !self.schema.is_empty() {
@@ -2611,6 +2673,26 @@ impl Workspace {
                             }
                         }
                     }
+                    TabKind::Activity(t) => {
+                        let Some(s) = t.selected_session() else {
+                            empty(ui);
+                            return;
+                        };
+                        for (name, value) in activity::fields(s) {
+                            if !needle.is_empty() && !name.contains(&needle) {
+                                continue;
+                            }
+                            ui.label(RichText::new(name).size(12.0).strong().color(theme.text));
+                            let mut v = value;
+                            let mono = name == "query";
+                            let mut te = TextEdit::multiline(&mut v).desired_rows(1).desired_width(f32::INFINITY).margin(egui::vec2(9.0, 6.0)).interactive(false);
+                            if mono {
+                                te = te.font(egui::TextStyle::Monospace);
+                            }
+                            ui.add(te);
+                            ui.add_space(10.0);
+                        }
+                    }
                     TabKind::Query(q) => {
                         let Some(res) = q.results.get(q.active_result) else {
                             empty(ui);
@@ -2705,7 +2787,6 @@ impl Workspace {
                                 TabKind::Table(t) => t.change_count() > 0,
                                 _ => false,
                             };
-                            let is_table = matches!(self.tabs[i].kind, TabKind::Table(_));
                             let title = self.tabs[i].title();
                             let g = ui.painter().layout_job(truncate(
                                 egui::text::LayoutJob::simple_singleline(
@@ -2743,7 +2824,11 @@ impl Workspace {
                             paint_icon(
                                 ui.painter(),
                                 ir,
-                                if is_table { Icon::Table } else { Icon::Code },
+                                match self.tabs[i].kind {
+                                    TabKind::Table(_) => Icon::Table,
+                                    TabKind::Query(_) => Icon::Code,
+                                    TabKind::Activity(_) => Icon::Activity,
+                                },
                                 if active { theme.accent } else { theme.faint },
                             );
                             let tx = tab.left() + 32.0;
@@ -2785,10 +2870,13 @@ impl Workspace {
         if matches!(self.dialog, Some(Dialog::ClearHistory)) {
             return self.draw_clear_history(ctx, theme);
         }
+        if matches!(self.dialog, Some(Dialog::Kill { .. })) {
+            return self.draw_kill(ctx, theme);
+        }
         let Some(d) = &mut self.dialog else { return };
         let mut close = false;
         match d {
-            Dialog::ClearHistory => {}
+            Dialog::ClearHistory | Dialog::Kill { .. } => {}
             Dialog::Confirm { title, message, statements, drop_item, tab } => {
                 modal("confirm", theme).show(ctx, |ui| {
                     ui.set_width(440.0);
@@ -3219,6 +3307,44 @@ impl Workspace {
         }
     }
 
+    fn draw_kill(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(Dialog::Kill { tab, session }) = &self.dialog else { return };
+        let (tab, s) = (*tab, session.clone());
+        let mut close = false;
+        let mut kill = false;
+        modal("kill", theme).show(ctx, |ui| {
+            ui.set_width(460.0);
+            modal_title(ui, theme, &format!("Kill session {}?", s.pid), &activity::kill_message(&s));
+            if !s.query.is_empty() {
+                Frame::new().fill(theme.input_bg).corner_radius(8).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0_f32, theme.grid_line)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let text: String = s.query.lines().take(8).collect::<Vec<_>>().join("\n");
+                    ui.label(RichText::new(text).monospace().size(12.0).color(theme.sql.text));
+                });
+                ui.add_space(18.0);
+            }
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, theme, Kind::Danger, None, "Kill session", None).clicked() {
+                        kill = true;
+                    }
+                    if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if kill {
+            if let Some(Tab { kind: TabKind::Activity(t), .. }) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                t.signal(s.pid, true);
+            }
+            close = true;
+        }
+        if close {
+            self.dialog = None;
+        }
+    }
+
     fn draw_clear_history(&mut self, ctx: &egui::Context, theme: &Theme) {
         let mut close = false;
         let n = self.history.entries.len();
@@ -3313,6 +3439,36 @@ fn paint_corner_masks(p: &egui::Painter, rect: egui::Rect, rad: f32, bg: Color32
         }
         p.add(mesh);
     }
+}
+
+/// Turns a click in the activity tab `tab` into a workspace action.
+fn activity_act(tab: u64, a: activity::Action) -> Act {
+    match a {
+        activity::Action::Kill(session) => Act::Dialog(Dialog::Kill { tab, session }),
+        activity::Action::Open(sql) => Act::NewQuery(sql),
+        activity::Action::Copy(s) => Act::Copy(s),
+        activity::Action::Toast(m, e) => Act::Toast(m, e),
+    }
+}
+
+/// Testing aid: once the list is loaded, TABLEMUX_TEST_ACTIVITY=kill asks to kill the
+/// first blocking session and "select" selects it.
+fn test_kill(t: &mut ActivityTab, tab: u64) -> Option<Dialog> {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mode = std::env::var("TABLEMUX_TEST_ACTIVITY").ok()?;
+    if !(mode == "kill" || mode == "select") || t.sessions.is_empty() {
+        return None;
+    }
+    let blocker: Vec<i32> = t.sessions.iter().flat_map(|s| s.blocked_by.iter().copied()).collect();
+    let s = t.sessions.iter().find(|s| blocker.contains(&s.pid)).or(t.sessions.first())?.clone();
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if mode == "select" {
+        t.selected = Some(s.pid);
+        return None;
+    }
+    Some(Dialog::Kill { tab, session: s })
 }
 
 /// A spinner with a short label under it, centered in `rect`.
