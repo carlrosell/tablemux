@@ -671,7 +671,7 @@ mod tests {
         // ⇧ after ⌘ ranges from the ⌘-clicked row
         g.click(7, egui::Modifiers::SHIFT);
         assert_eq!(g.selected_rows(100), vec![7, 8, 9]);
-        // ⌘-clicking the focused row takes it out and moves focus to a neighbour
+        // ⌘-clicking the focused row takes it out and moves focus to a neighbor
         g.click(7, cmd());
         assert_eq!(g.selected_rows(100), vec![8, 9]);
         assert!(g.multi());

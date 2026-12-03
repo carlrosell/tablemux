@@ -100,7 +100,7 @@ pub struct Ssh {
 pub struct Connection {
     pub id: String,
     pub name: String,
-    /// Status colour, RGB.
+    /// Status color, RGB.
     pub color: [u8; 3],
     pub tag: Tag,
     pub host: String,

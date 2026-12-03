@@ -18,7 +18,7 @@ ships as a single ~3.5 MB download.
 
 ## Features
 
-- **Connections:** save connections with a name, colour and tag (local, development,
+- **Connections:** save connections with a name, color and tag (local, development,
   testing, staging, production), or paste a `postgres://` URL to fill the form.
   Supports SSL from off to verify-full (checked against the Mac's trusted certificates
   or your provider's CA file) and startup commands that run right after connecting.
@@ -157,7 +157,7 @@ the **Open Anyway** prompt on first launch.
 | `app/src/model.rs` | Saved connections and preferences |
 | `app/src/tunnel.rs` | SSH tunnels through the system `ssh` |
 | `app/src/update.rs` | In-app updates from GitHub Releases |
-| `app/src/theme.rs` | Colours, fonts and widgets for both themes |
+| `app/src/theme.rs` | Colors, fonts and widgets for both themes |
 | `app/MECHANICS.md` | The exact rules the app follows (paging, filters, editing, fonts) |
 
 ## Limitations

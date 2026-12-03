@@ -153,7 +153,7 @@ impl Default for Theme {
     }
 }
 
-/// Tag colour shown next to a connection's name.
+/// Tag color shown next to a connection's name.
 pub fn tag_color(tag: crate::model::Tag) -> Color32 {
     use crate::model::Tag::*;
     match tag {
@@ -166,7 +166,7 @@ pub fn tag_color(tag: crate::model::Tag) -> Color32 {
     }
 }
 
-/// Status colours offered in the connection form.
+/// Status colors offered in the connection form.
 pub const STATUS_COLORS: [[u8; 3]; 8] = [
     [0xF8, 0xF8, 0xF8],
     [0x68, 0x6B, 0x6F],

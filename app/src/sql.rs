@@ -1,4 +1,4 @@
-//! SQL text helpers: quoting, statement splitting, filter building and syntax colouring.
+//! SQL text helpers: quoting, statement splitting, filter building and syntax coloring.
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
 
@@ -301,7 +301,7 @@ pub fn build_where(filters: &[Filter], columns: &[String], use_or: bool) -> Stri
     parts.join(if use_or { " OR " } else { " AND " })
 }
 
-// ---------------------------------------------------------------- syntax colouring
+// ---------------------------------------------------------------- syntax coloring
 
 pub const KEYWORDS: &[&str] = &[
     "ADD", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC", "BEGIN", "BETWEEN", "BY",
@@ -388,7 +388,7 @@ pub fn highlight(src: &str, font: FontId, c: &SqlColors) -> LayoutJob {
     job
 }
 
-/// A word the SQL colouring treats as a keyword (case-insensitive).
+/// A word the SQL coloring treats as a keyword (case-insensitive).
 pub fn is_keyword(w: &str) -> bool {
     KEYWORDS.binary_search(&w.to_ascii_uppercase().as_str()).is_ok()
 }

@@ -1,12 +1,12 @@
-# TableMux behaviour (PostgreSQL)
+# TableMux behavior (PostgreSQL)
 
 The rules the app follows. Machine-readable values are in `mechanics.json`.
 
 ## Connections
 | Rule | Value |
 |---|---|
-| Saved per connection | name, status colour, tag, host/socket, port, user, password mode, database, SSL mode, limit rows, show system schemas, startup (bootstrap) commands, SSH tunnel |
-| Default status colour | #F8F8F8 |
+| Saved per connection | name, status color, tag, host/socket, port, user, password mode, database, SSL mode, limit rows, show system schemas, startup (bootstrap) commands, SSH tunnel |
+| Default status color | #F8F8F8 |
 | Tags | local, development, testing, staging, production |
 | Password modes | save in Keychain, ask every time, no password |
 | Saved passwords | macOS Keychain, service "TableMux", account = connection id (SSH: id + ":ssh"); connections.json holds none |
@@ -103,7 +103,7 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Analyze | ⌘⇧E: `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, sent as `BEGIN; …; ROLLBACK`, or inside an open transaction as `SAVEPOINT; …; ROLLBACK TO SAVEPOINT` |
 | Statements | one at a time; an EXPLAIN typed in the editor is replaced; SELECT, WITH, INSERT, UPDATE, DELETE, MERGE, VALUES, TABLE, EXECUTE, CREATE … AS, DECLARE |
 | Self time | the step's time minus its children's; under Gather the time per loop, else time × loops |
-| Bar colour | blue under 20% of the total, amber from 20%, red from 50%; the largest step gets a tinted row |
+| Bar color | blue under 20% of the total, amber from 20%, red from 50%; the largest step gets a tinted row |
 | Discards warning | rows removed by the filter ≥ 1,000 and ≥ 9× the rows kept (Analyze only) |
 | Estimate warning | actual and estimated rows per loop differ ≥ 10× and the larger is ≥ 100; not for too-high estimates of a step a LIMIT stopped early |
 | Disk warnings | Sort Space Type = Disk; Hash Batches > 1 |

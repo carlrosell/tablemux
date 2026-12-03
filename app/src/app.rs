@@ -792,7 +792,7 @@ fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // The row is as tall as its tallest part was last frame (the icon at least), so the
-            // icon, the text and the buttons all centre on the same line.
+            // icon, the text and the buttons all center on the same line.
             let h_id = ui.id().with("update-banner-h");
             let last_text_h = ui.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(30.0);
             let h = last_text_h.max(30.0);
@@ -3160,7 +3160,7 @@ fn paint_corner_masks(p: &egui::Painter, rect: egui::Rect, rad: f32, bg: Color32
     }
 }
 
-/// A spinner with a short label under it, centred in `rect`.
+/// A spinner with a short label under it, centered in `rect`.
 fn paint_loading(ui: &egui::Ui, theme: &Theme, rect: egui::Rect, label: &str, size: f32) {
     let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(12.5), theme.muted);
     let gap = 12.0;
@@ -4049,7 +4049,7 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
     });
 }
 
-/// A full-width clickable row: a table icon, `title`, `sub` in a fainter colour and an arrow.
+/// A full-width clickable row: a table icon, `title`, `sub` in a fainter color and an arrow.
 fn link_row(ui: &mut egui::Ui, theme: &Theme, title: &str, sub: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
     let p = ui.painter();
