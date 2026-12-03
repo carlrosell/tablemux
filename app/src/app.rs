@@ -3491,7 +3491,8 @@ impl TableTab {
             structure_error: None,
             elapsed_ms: 0,
             committing: false,
-            paging_open: false,
+            // Testing aid: TABLEMUX_TEST_PAGING=1 opens the paging popover.
+            paging_open: std::env::var_os("TABLEMUX_TEST_PAGING").is_some(),
             paging_text: (limit.to_string(), "0".into()),
             details_rows: Vec::new(),
             details_buf: Vec::new(),
@@ -3929,20 +3930,26 @@ fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, 
                 .title_bar(false)
                 .resizable(false)
                 .frame(Frame::popup(ui.style()).inner_margin(Margin::same(14)))
-                .fixed_pos(pr.left_top() - egui::vec2(60.0, 140.0))
+                // above the range button, right edges lined up
+                .pivot(Align2::RIGHT_BOTTOM)
+                .fixed_pos(pr.right_top() - egui::vec2(0.0, 6.0))
                 .show(ui.ctx(), |ui| {
+                    ui.set_width(196.0);
                     ui.label(section_label("Paging", theme));
-                    ui.add_space(6.0);
-                    egui::Grid::new(("pg", id)).spacing([10.0, 8.0]).show(ui, |ui| {
-                        ui.label(RichText::new("Limit").color(theme.muted));
-                        ui.add(field(&mut t.paging_text.0, &crate::model::DEFAULT_ROW_LIMIT.to_string(), 100.0));
-                        ui.end_row();
-                        ui.label(RichText::new("Offset").color(theme.muted));
-                        ui.add(field(&mut t.paging_text.1, "0", 100.0));
-                        ui.end_row();
-                    });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    let default_limit = crate::model::DEFAULT_ROW_LIMIT.to_string();
+                    let (limit, offset) = &mut t.paging_text;
+                    for (label, text, hint) in [("Limit", limit, default_limit.as_str()), ("Offset", offset, "0")] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(label).color(theme.muted));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(field(text, hint, 96.0).horizontal_align(Align::RIGHT));
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, theme, Kind::Primary, None, "Apply", None).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
                             t.limit = t.paging_text.0.trim().parse().unwrap_or(t.limit).max(1);
                             t.offset = t.paging_text.1.trim().parse().unwrap_or(t.offset);
@@ -3952,7 +3959,7 @@ fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, 
                         if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
                             t.paging_open = false;
                         }
-                    });
+                    }));
                 });
         }
     } else if icon_button_sized(ui, theme, Icon::Refresh, "Reload structure", 28.0, false).clicked() {
