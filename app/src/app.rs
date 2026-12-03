@@ -3,6 +3,7 @@
 use crate::complete::{self, Catalog};
 use crate::db::{self, DataRequest, DbHandle, ForeignKey, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
+use crate::history::{self, History};
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
 use crate::update::{self, Updater};
 use crate::sql::{self, ident, literal, qualified, ColumnDef, Filter, FilterOp, IndexDef};
@@ -179,6 +180,7 @@ enum Dialog {
     Index { tab: u64, schema: String, table: String, columns: Vec<String>, form: IndexDef, error: Option<String>, running: bool },
     Preview { sql: String },
     Databases { list: Option<Vec<String>>, filter: String },
+    ClearHistory,
     OpenAnything { filter: String },
 }
 
@@ -205,7 +207,9 @@ struct Workspace {
     active: Option<usize>,
     next_id: u64,
     log: Vec<LogLine>,
-    history: Vec<String>,
+    /// Queries run on this connection, saved across restarts.
+    history: History,
+    history_search: String,
     show_console: bool,
     show_left: bool,
     show_right: bool,
@@ -262,11 +266,24 @@ impl App {
                 c.tag = Tag::Local;
                 c.color = [0xDA, 0xEB, 0xC2];
                 c.name = "Shop (local)".into();
+                // a fixed id keeps query history between test runs, only in a test settings folder
+                c.id = if std::env::var_os("TABLEMUX_CONFIG_DIR").is_some() { "test-url".into() } else { String::new() };
                 // TABLEMUX_TEST_SSH='{"host":"127.0.0.1","port":2222,...}' goes through an SSH tunnel
                 if let Some(ssh) = std::env::var("TABLEMUX_TEST_SSH").ok().and_then(|j| serde_json::from_str::<Ssh>(&j).ok()) {
                     c.ssh = Ssh { enabled: true, ..ssh };
                 }
-                ws = Some(Workspace::new(c, &cc.egui_ctx));
+                let mut w = Workspace::new(c, &cc.egui_ctx);
+                // TABLEMUX_TEST_HISTORY=1 shows the History panel; other text searches it,
+                // and "clear" opens the Clear history dialog
+                if let Ok(v) = std::env::var("TABLEMUX_TEST_HISTORY") {
+                    w.side_mode = SideMode::History;
+                    match v.as_str() {
+                        "1" => {}
+                        "clear" => w.dialog = Some(Dialog::ClearHistory),
+                        _ => w.history_search = v,
+                    }
+                }
+                ws = Some(w);
                 test_open = Some((
                     std::env::var("TABLEMUX_TEST_OPEN").unwrap_or_default(),
                     std::env::var("TABLEMUX_TEST_SQL").unwrap_or_default(),
@@ -1279,6 +1296,7 @@ fn draw_password_prompt(ctx: &egui::Context, theme: &Theme, w: &mut Welcome) {
 impl Workspace {
     fn new(conn: Connection, ctx: &egui::Context) -> Workspace {
         let db = DbHandle::open(conn.clone(), ctx.clone());
+        let history = History::load(&conn.id);
         Workspace {
             conn,
             db,
@@ -1296,7 +1314,8 @@ impl Workspace {
             active: None,
             next_id: 1,
             log: Vec::new(),
-            history: Vec::new(),
+            history,
+            history_search: String::new(),
             show_console: false,
             show_left: true,
             show_right: true,
@@ -1653,7 +1672,7 @@ impl Workspace {
                     q.title = item.name.clone();
                     q.running = true;
                 }
-                self.history.push(sql.clone());
+                self.history.add(&sql, &self.conn.database_or_default());
                 self.db.send(Req::Run { tab: id, statements: vec![sql.trim_end_matches(';').to_string()] });
                 return;
             }
@@ -1741,7 +1760,6 @@ impl Workspace {
         match t.change_statements() {
             Ok(st) => {
                 t.committing = true;
-                self.history.extend(st.iter().cloned());
                 self.db.send(Req::Batch { tab: id, statements: st });
             }
             Err(e) => self.toast(ctx, e, true),
@@ -1762,10 +1780,9 @@ impl Workspace {
                         q.running = true;
                         q.error = None;
                     }
+                    let db = self.conn.database_or_default();
                     for s in &statements {
-                        if self.history.last() != Some(s) {
-                            self.history.push(s.clone());
-                        }
+                        self.history.add(s, &db);
                     }
                     self.db.send(Req::Run { tab, statements });
                 }
@@ -1775,6 +1792,7 @@ impl Workspace {
                         Ok(sql) => {
                             q.running = true;
                             q.error = None;
+                            self.history.add(&sql, &self.conn.database_or_default());
                             self.db.send(Req::Explain { tab, sql, analyze });
                         }
                         Err(e) => q.error = Some(e),
@@ -2271,29 +2289,7 @@ impl Workspace {
                         theme::segmented_width(ui, theme, &mut self.side_mode, &[(SideMode::Items, "Items"), (SideMode::History, "History")], Some(w));
                     });
                 if self.side_mode == SideMode::History {
-                    ui.label(section_label("Session history", theme));
-                    ui.add_space(6.0);
-                    if self.history.is_empty() {
-                        ui.label(RichText::new("Queries you run appear here.").size(12.0).color(theme.faint));
-                    }
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        for h in self.history.iter().rev() {
-                            let first: String = h.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::same(7), theme.hover);
-                            }
-                            let mut job = egui::text::LayoutJob::simple(first, egui::FontId::monospace(11.0), theme.muted, rect.width() - 16.0);
-                            job.wrap.max_rows = 2;
-                            job.wrap.break_anywhere = true;
-                            let g = ui.painter().layout_job(job);
-                            ui.painter().galley(rect.min + egui::vec2(8.0, 6.0), g, theme.muted);
-                            if resp.double_clicked() {
-                                acts.push(Act::NewQuery(h.clone()));
-                            }
-                            resp.on_hover_text("Double-click to open in a new query");
-                        }
-                    });
+                    self.draw_history(ui, theme, acts);
                     return;
                 }
                 let mut schema = self.schema.clone();
@@ -2786,9 +2782,13 @@ impl Workspace {
     }
 
     fn draw_dialog(&mut self, ctx: &egui::Context, theme: &Theme, acts: &mut Vec<Act>) {
+        if matches!(self.dialog, Some(Dialog::ClearHistory)) {
+            return self.draw_clear_history(ctx, theme);
+        }
         let Some(d) = &mut self.dialog else { return };
         let mut close = false;
         match d {
+            Dialog::ClearHistory => {}
             Dialog::Confirm { title, message, statements, drop_item, tab } => {
                 modal("confirm", theme).show(ctx, |ui| {
                     ui.set_width(440.0);
@@ -2809,7 +2809,8 @@ impl Workspace {
                                     }
                                 }
                                 let st = std::mem::take(statements);
-                                self.history.extend(st.iter().cloned());
+                                let db = self.conn.database_or_default();
+                                st.iter().for_each(|s| self.history.add(s, &db));
                                 self.db.send(Req::Batch { tab: *tab, statements: st });
                                 close = true;
                             }
@@ -2888,7 +2889,8 @@ impl Workspace {
                             ui.add_enabled_ui(ready, |ui| {
                                 if button(ui, theme, Kind::Primary, None, label, None).clicked() {
                                     if let Ok(st) = &statements {
-                                        self.history.extend(st.iter().cloned());
+                                        let db = self.conn.database_or_default();
+                                        st.iter().for_each(|s| self.history.add(s, &db));
                                         self.db.send(Req::Batch { tab: *tab, statements: st.clone() });
                                         *running = true;
                                         *error = None;
@@ -2973,7 +2975,7 @@ impl Workspace {
                             ui.add_enabled_ui(statement.is_ok() && !*running, |ui| {
                                 if button(ui, theme, Kind::Primary, None, if *running { "Building…" } else { "Add index" }, None).clicked() {
                                     if let Ok(st) = &statement {
-                                        self.history.push(st.clone());
+                                        self.history.add(st, &self.conn.database_or_default());
                                         self.db.send(Req::Batch { tab: *tab, statements: vec![st.clone()] });
                                         *running = true;
                                         *error = None;
@@ -3084,6 +3086,159 @@ impl Workspace {
                 });
             }
         }
+        if close {
+            self.dialog = None;
+        }
+    }
+
+    /// The History side panel: queries run on this connection, newest first, by day.
+    fn draw_history(&mut self, ui: &mut egui::Ui, theme: &Theme, acts: &mut Vec<Act>) {
+        ui.horizontal(|ui| {
+            ui.label(section_label("History", theme));
+            if !self.history.entries.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui.add(egui::Label::new(RichText::new("Clear…").size(11.5).color(theme.faint)).sense(Sense::click()));
+                    if r.clicked() {
+                        acts.push(Act::Dialog(Dialog::ClearHistory));
+                    }
+                    r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Forget every query run on this connection");
+                });
+            }
+        });
+        ui.add_space(6.0);
+        if self.history.entries.is_empty() {
+            ui.label(RichText::new("Queries you run on this connection appear here, and stay after you quit.").size(12.0).color(theme.faint));
+            return;
+        }
+        search_field(ui, theme, &mut self.history_search, "Search history", f32::INFINITY);
+        ui.add_space(6.0);
+        let hits = self.history.search(&self.history_search);
+        if hits.is_empty() {
+            ui.label(RichText::new("No queries match.").size(12.0).color(theme.faint));
+            return;
+        }
+
+        enum Row {
+            Day(String),
+            Entry(usize),
+        }
+        const DAY_H: f32 = 28.0;
+        const ENTRY_H: f32 = 46.0;
+        let now = history::now();
+        let mut rows = Vec::with_capacity(hits.len() + 8);
+        let mut last_day = String::new();
+        for &i in &hits {
+            let day = history::day_label(self.history.entries[i].at, now);
+            if day != last_day {
+                rows.push(Row::Day(day.clone()));
+                last_day = day;
+            }
+            rows.push(Row::Entry(i));
+        }
+        let total: f32 = rows.iter().map(|r| if matches!(r, Row::Day(_)) { DAY_H } else { ENTRY_H }).sum();
+        let current_db = self.conn.database_or_default();
+        let mut remove = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+            let w = ui.available_width();
+            let (area, _) = ui.allocate_exact_size(egui::vec2(w, total), Sense::hover());
+            let mut y = 0.0;
+            for row in &rows {
+                let h = if matches!(row, Row::Day(_)) { DAY_H } else { ENTRY_H };
+                let rect = egui::Rect::from_min_size(area.min + egui::vec2(0.0, y), egui::vec2(w, h));
+                y += h;
+                if rect.max.y < area.min.y + view.min.y || rect.min.y > area.min.y + view.max.y {
+                    continue;
+                }
+                match row {
+                    Row::Day(day) => {
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0),
+                            Align2::LEFT_BOTTOM,
+                            day,
+                            egui::FontId::proportional(11.5),
+                            theme.muted,
+                        );
+                    }
+                    Row::Entry(i) => {
+                        let e = &self.history.entries[*i];
+                        let resp = ui.interact(rect, egui::Id::new(("history", e.at, *i)), Sense::click());
+                        let p = ui.painter();
+                        if resp.hovered() || resp.context_menu_opened() {
+                            p.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(7), theme.hover);
+                        }
+                        let time = history::time_label(e.at);
+                        let time_r = p.text(egui::pos2(rect.right() - 8.0, rect.top() + 7.0), Align2::RIGHT_TOP, &time, egui::FontId::proportional(10.5), theme.faint);
+                        let other_db = e.db != current_db && !e.db.is_empty();
+                        if other_db {
+                            text_trunc(p, egui::pos2(rect.right() - 8.0, time_r.bottom() + 3.0), Align2::RIGHT_TOP, e.db.clone(), egui::FontId::proportional(10.5), theme.faint, 72.0);
+                        }
+                        let text_w = (rect.width() - 16.0 - if other_db { 80.0 } else { time_r.width() + 8.0 }).max(20.0);
+                        let flat: String = e.sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                        let mut job = egui::text::LayoutJob::simple(flat, egui::FontId::monospace(11.0), theme.text, text_w);
+                        job.wrap.max_rows = 2;
+                        let g = p.layout_job(job);
+                        p.galley(rect.min + egui::vec2(8.0, 7.0), g, theme.text);
+                        if resp.double_clicked() {
+                            acts.push(Act::NewQuery(e.sql.clone()));
+                        }
+                        let resp = resp.on_hover_ui(|ui| {
+                            ui.set_max_width(460.0);
+                            let lines: Vec<&str> = e.sql.lines().collect();
+                            let mut shown = lines.iter().take(24).copied().collect::<Vec<_>>().join("\n");
+                            if lines.len() > 24 {
+                                shown.push_str(&format!("\n… {} more lines", lines.len() - 24));
+                            }
+                            ui.label(RichText::new(shown).monospace().size(11.5).color(theme.text));
+                            ui.add_space(4.0);
+                            let day = history::day_label(e.at, now);
+                            let when = if day == "Today" || day == "Yesterday" { format!("{day} at {time}") } else { format!("{day}, {time}") };
+                            ui.label(RichText::new(format!("{when} on {}", e.db)).size(11.5).color(theme.muted));
+                            ui.label(RichText::new("Double-click to open in a new query").size(11.5).color(theme.faint));
+                        });
+                        resp.context_menu(|ui| {
+                            if ui.button("Open in new query").clicked() {
+                                acts.push(Act::NewQuery(e.sql.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy SQL").clicked() {
+                                ui.ctx().copy_text(e.sql.clone());
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Remove from history").clicked() {
+                                remove = Some(*i);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        if let Some(i) = remove {
+            self.history.remove(i);
+        }
+    }
+
+    fn draw_clear_history(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let mut close = false;
+        let n = self.history.entries.len();
+        modal("clear_history", theme).show(ctx, |ui| {
+            ui.set_width(400.0);
+            let what = if n == 1 { "the 1 query".to_string() } else { format!("the {} queries", group(n as i64)) };
+            modal_title(ui, theme, "Clear history?", &format!("This forgets {what} run on {}. It can't be undone.", self.conn.display_name()));
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, theme, Kind::Danger, None, "Clear history", None).clicked() {
+                        self.history.clear();
+                        self.history_search.clear();
+                        close = true;
+                    }
+                    if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
         if close {
             self.dialog = None;
         }

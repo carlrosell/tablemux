@@ -303,7 +303,7 @@ pub fn new_id() -> String {
 
 /// Settings folder. The app was called Tablecraft before; its folder is moved over once
 /// so saved connections and preferences survive the rename.
-fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     // Testing aid: keep settings somewhere else (this also switches the Keychain service).
     if let Some(dir) = std::env::var_os("TABLEMUX_CONFIG_DIR") {
         return Some(PathBuf::from(dir));
@@ -436,6 +436,7 @@ impl Store {
         }
         let c = self.connections.remove(i);
         self.save()?;
+        crate::history::History::delete_saved(&c.id);
         if secrets::AVAILABLE {
             secrets::delete(&secrets::db_account(&c.id))?;
             secrets::delete(&secrets::ssh_account(&c.id))?;

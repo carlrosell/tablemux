@@ -50,8 +50,10 @@ ships as a single ~3.5 MB download.
 - **Export to CSV:** a table exports every row that matches its filters, in its sort
   order, streamed straight to a file in Downloads, so millions of rows are fine. Progress
   and a Stop button show while it runs. A query exports its result.
-- **Extras:** row detail panel, query history, statement console, quick open (⌘P), and
-  dark and light themes.
+- **Query history:** every query you run is kept per connection, also after you quit,
+  grouped by day. Search it, double-click one to open it in a new query, or remove it.
+- **Extras:** row detail panel, statement console, quick open (⌘P), and dark and light
+  themes.
 
 ## Install
 

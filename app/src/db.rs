@@ -1059,7 +1059,7 @@ mod live_tests {
         let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
         let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
-        let mut run = |h: &mut DbHandle, st: &str| {
+        let run = |h: &mut DbHandle, st: &str| {
             h.send(Req::Run { tab: 1, statements: vec![st.into()] });
             match wait(h) {
                 Resp::Run { results, error: None, .. } => results.into_iter().find(|r| r.has_rows()).and_then(|r| r.rows[0][0].clone()),

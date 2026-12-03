@@ -3077,6 +3077,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui_extras",
+ "libc",
  "native-tls",
  "png 0.17.16",
  "postgres",

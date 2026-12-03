@@ -2,6 +2,7 @@ mod app;
 mod complete;
 mod db;
 mod grid;
+mod history;
 mod icon;
 mod model;
 mod plan;

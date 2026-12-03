@@ -96,6 +96,18 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Inserted text | names quoted when needed (`"Mixed Case"`); keywords and built-in functions in the case you typed; functions as `name()` with the cursor inside |
 | Catalog | schemas, relations (5,000), columns (60,000) and functions outside pg_catalog / information_schema, loaded with the item list |
 
+## Query history
+| Rule | Value |
+|---|---|
+| Recorded | statements run in the SQL editor (also explained ones), structure changes (columns, indexes, drops) and sequence opens; not saved row edits (those are in the console) |
+| Kept | per saved connection, across restarts: `history/<connection id>.jsonl` in the settings folder, readable by you only (0600) |
+| Repeats | a statement run again moves to the top; each statement is listed once |
+| Size | newest 1,000 per connection; statements over 64 KB stay for the session only |
+| Panel | newest first under Today, Yesterday and dates; time on the right, plus the database when it isn't the current one |
+| Search | every word must appear, any case |
+| Open | double-click, or right-click: Open in new query, Copy SQL, Remove from history |
+| Clear… | asks first; forgets the whole connection's history. Removing a connection deletes its history |
+
 ## Query plans
 | Rule | Value |
 |---|---|
