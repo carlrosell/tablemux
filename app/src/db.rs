@@ -129,6 +129,8 @@ pub enum Req {
     /// The plan for one statement. With `analyze` the statement runs, inside a
     /// transaction (or savepoint) that is rolled back.
     Explain { tab: u64, sql: String, analyze: bool },
+    /// Streams every row of `select` to a CSV file with COPY, so the rows never sit in memory.
+    Export { tab: u64, select: String, path: std::path::PathBuf },
 }
 
 pub enum Resp {
@@ -144,6 +146,10 @@ pub enum Resp {
     Databases(Result<Vec<String>, String>),
     Catalog(Result<crate::complete::Catalog, String>),
     Explain { tab: u64, result: Result<crate::plan::Plan, String> },
+    /// Rows and bytes written so far; sent while an export runs (not an answer to a request).
+    ExportProgress { tab: u64, rows: u64, bytes: u64 },
+    /// The file and its number of rows.
+    Export { tab: u64, result: Result<(std::path::PathBuf, u64), String> },
     /// Every statement sent to the server, for the console.
     Log { sql: String, ms: u128, ok: bool },
 }
@@ -155,6 +161,18 @@ pub struct DbHandle {
     pub rx: Receiver<Resp>,
     cancel: Arc<Mutex<Option<CancelFn>>>,
     pub pending: usize,
+    /// The file an export is writing, so closing the workspace can stop it and remove it.
+    exporting: Arc<Mutex<Option<std::path::PathBuf>>>,
+}
+
+impl Drop for DbHandle {
+    fn drop(&mut self) {
+        let file = self.exporting.lock().ok().and_then(|mut g| g.take());
+        if let Some(path) = file {
+            self.cancel();
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl DbHandle {
@@ -163,8 +181,10 @@ impl DbHandle {
         let (worker_tx, rx) = channel::<Resp>();
         let cancel: Arc<Mutex<Option<CancelFn>>> = Arc::new(Mutex::new(None));
         let cancel2 = cancel.clone();
-        std::thread::spawn(move || worker(conn, worker_rx, worker_tx, cancel2, ctx));
-        DbHandle { tx, rx, cancel, pending: 1 }
+        let exporting: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        let exporting2 = exporting.clone();
+        std::thread::spawn(move || worker(conn, worker_rx, worker_tx, cancel2, exporting2, ctx));
+        DbHandle { tx, rx, cancel, pending: 1, exporting }
     }
 
     pub fn send(&mut self, r: Req) {
@@ -346,6 +366,10 @@ fn server_version(client: &mut Client) -> Result<String, String> {
 }
 
 pub fn fmt_err(e: postgres::Error) -> String {
+    fmt_err_ref(&e)
+}
+
+fn fmt_err_ref(e: &postgres::Error) -> String {
     if let Some(db) = e.as_db_error() {
         let mut s = format!("{}: {}", db.severity(), db.message());
         if let Some(d) = db.detail() {
@@ -357,7 +381,7 @@ pub fn fmt_err(e: postgres::Error) -> String {
         s
     } else {
         let mut s = e.to_string();
-        let mut src = std::error::Error::source(&e);
+        let mut src = std::error::Error::source(e);
         while let Some(inner) = src {
             s.push_str(&format!(": {inner}"));
             src = inner.source();
@@ -397,6 +421,19 @@ fn simple(client: &mut Client, sql: &str) -> Result<Vec<QueryResult>, String> {
     Ok(out)
 }
 
+/// A COPY stream's read error: the server's message, or "stopped" after a cancel.
+fn copy_err(e: std::io::Error) -> String {
+    let msg = match e.get_ref().and_then(|inner| inner.downcast_ref::<postgres::Error>()) {
+        Some(pe) => fmt_err_ref(pe),
+        None => e.to_string(),
+    };
+    if msg.contains("canceling statement due to user request") {
+        "Export stopped.".into()
+    } else {
+        msg
+    }
+}
+
 /// The plan from an EXPLAIN (FORMAT JSON) among the results of a statement list.
 fn plan_from(results: &[QueryResult], analyzed: bool) -> Result<crate::plan::Plan, String> {
     let json = results
@@ -414,6 +451,7 @@ struct Worker {
     /// Kept open for as long as `client` uses it.
     tunnel: Option<Tunnel>,
     cancel: Arc<Mutex<Option<CancelFn>>>,
+    exporting: Arc<Mutex<Option<std::path::PathBuf>>>,
     tx: Sender<Resp>,
     ctx: egui::Context,
 }
@@ -504,6 +542,20 @@ impl Worker {
             }
             Req::Catalog { schema } => Resp::Catalog(self.catalog(schema)),
             Req::Explain { tab, sql, analyze } => Resp::Explain { tab, result: self.explain(&sql, analyze) },
+            Req::Export { tab, select, path } => {
+                if let Ok(mut g) = self.exporting.lock() {
+                    *g = Some(path.clone());
+                }
+                let result = self.export(tab, &select, &path).map(|rows| (path.clone(), rows));
+                if let Ok(mut g) = self.exporting.lock() {
+                    *g = None;
+                }
+                if result.is_err() {
+                    // no half-written files
+                    let _ = std::fs::remove_file(&path);
+                }
+                Resp::Export { tab, result }
+            }
             Req::Data { tab, req } => Resp::Data { tab, result: self.data(req) },
             Req::Structure { tab, schema, table } => Resp::Structure { tab, result: self.structure(&schema, &table) },
             Req::Run { tab, statements } => {
@@ -564,6 +616,74 @@ impl Worker {
                 self.one("SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate ORDER BY datname")
                     .map(|r| r.rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect()),
             ),
+        }
+    }
+
+    fn export(&mut self, tab: u64, select: &str, path: &std::path::Path) -> Result<u64, String> {
+        use std::io::{Read, Write};
+        let copy = format!("COPY ({select}) TO STDOUT WITH (FORMAT csv, HEADER)");
+        let started = Instant::now();
+        let file = std::fs::File::create(path).map_err(|e| format!("Couldn't create {}: {e}", path.display()))?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        let mut reader = match self.client.copy_out(&copy) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.tx.send(Resp::Log { sql: copy, ms: started.elapsed().as_millis(), ok: false });
+                return Err(fmt_err(e));
+            }
+        };
+        let mut buf = vec![0u8; 1 << 16];
+        // records end at a newline outside quotes; values may hold newlines of their own
+        let (mut records, mut bytes, mut quoted) = (0u64, 0u64, false);
+        let mut last = Instant::now();
+        let mut failed: Option<String> = None;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    // after a write error, the cancel's own error isn't the news
+                    failed.get_or_insert(copy_err(e));
+                    break;
+                }
+            };
+            if failed.is_some() {
+                continue; // drain what the server already sent after a write error
+            }
+            for &b in &buf[..n] {
+                match b {
+                    b'"' => quoted = !quoted,
+                    b'\n' if !quoted => records += 1,
+                    _ => {}
+                }
+            }
+            bytes += n as u64;
+            if let Err(e) = out.write_all(&buf[..n]) {
+                failed = Some(format!("Couldn't write {}: {e}", path.display()));
+                // stop the server, then read to the end so the connection stays usable
+                if let Ok(g) = self.cancel.lock() {
+                    if let Some(f) = g.as_ref() {
+                        f();
+                    }
+                }
+                continue;
+            }
+            if last.elapsed() >= Duration::from_millis(150) {
+                last = Instant::now();
+                let _ = self.tx.send(Resp::ExportProgress { tab, rows: records.saturating_sub(1), bytes });
+                self.ctx.request_repaint();
+            }
+        }
+        drop(reader);
+        if failed.is_none() {
+            if let Err(e) = out.flush() {
+                failed = Some(format!("Couldn't write {}: {e}", path.display()));
+            }
+        }
+        let _ = self.tx.send(Resp::Log { sql: copy, ms: started.elapsed().as_millis(), ok: failed.is_none() });
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(records.saturating_sub(1)),
         }
     }
 
@@ -794,6 +914,7 @@ fn worker(
     rx: Receiver<Req>,
     tx: Sender<Resp>,
     cancel: Arc<Mutex<Option<CancelFn>>>,
+    exporting: Arc<Mutex<Option<std::path::PathBuf>>>,
     ctx: egui::Context,
 ) {
     let (client, cancel_fn, tunnel) = match open(&conn) {
@@ -807,7 +928,7 @@ fn worker(
     if let Ok(mut g) = cancel.lock() {
         *g = Some(cancel_fn);
     }
-    let mut w = Worker { conn: conn.clone(), client, tunnel, cancel, tx: tx.clone(), ctx: ctx.clone() };
+    let mut w = Worker { conn: conn.clone(), client, tunnel, cancel, exporting, tx: tx.clone(), ctx: ctx.clone() };
     if !conn.startup_commands.trim().is_empty() {
         let _ = w.q(&conn.startup_commands);
     }
@@ -876,6 +997,61 @@ mod live_tests {
                 r => return r,
             }
         }
+    }
+
+    #[test]
+    fn live_export_streams_every_row() {
+        let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        assert!(matches!(wait(&h), Resp::Connected { .. }));
+        h.send(Req::Batch {
+            tab: 1,
+            statements: vec![
+                "DROP TABLE IF EXISTS tc_export".into(),
+                // every 1000th value has a comma, a quote and a line break in it
+                "CREATE TABLE tc_export AS SELECT g AS n, CASE WHEN g % 1000 = 0 THEN E'a, \"b\"\nc' ELSE 'x' || g END AS body FROM generate_series(1, 200000) g".into(),
+            ],
+        });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        let dir = std::env::temp_dir().join(format!("tc-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("all.csv");
+        h.send(Req::Export { tab: 1, select: "SELECT * FROM tc_export WHERE n > 100 ORDER BY n DESC".into(), path: path.clone() });
+        let mut progress = 0;
+        let rows = loop {
+            match h.rx.recv_timeout(Duration::from_secs(30)).expect("no answer") {
+                Resp::ExportProgress { .. } => progress += 1,
+                Resp::Export { result, .. } => break result.unwrap().1,
+                _ => {}
+            }
+        };
+        assert_eq!(rows, 199_900);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("n,body\n200000,\"a, \"\"b\"\"\nc\"\n199999,x199999\n"), "{}", &text[..60]);
+        eprintln!("export: {} bytes, {progress} progress messages", text.len());
+
+        // stopping halfway leaves no file behind
+        let slow = dir.join("slow.csv");
+        h.send(Req::Export { tab: 1, select: "SELECT n, pg_sleep(0.0002) FROM tc_export".into(), path: slow.clone() });
+        let err = loop {
+            match h.rx.recv_timeout(Duration::from_secs(30)).expect("no answer") {
+                Resp::ExportProgress { rows, .. } if rows > 0 => h.cancel(),
+                Resp::Export { result, .. } => break result.unwrap_err(),
+                _ => {}
+            }
+        };
+        assert_eq!(err, "Export stopped.");
+        assert!(!slow.exists());
+        // the connection still works, and errors come back as messages
+        h.send(Req::Export { tab: 1, select: "SELECT nope FROM tc_export".into(), path: dir.join("bad.csv") });
+        match wait(&h) {
+            Resp::Export { result, .. } => assert!(result.unwrap_err().contains("nope"), "column error"),
+            _ => panic!(),
+        }
+        assert!(!dir.join("bad.csv").exists());
+        h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_export".into()] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -51,6 +51,17 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | Copy | ⌘C copies the focused cell, or every selected row as tab-separated lines |
 | Pending changes | shown in their own bar above the bottom bar, with Review, Discard and Commit |
 
+## Export
+| Rule | Value |
+|---|---|
+| Table tab | every row matching the applied filters, in the current sort: `COPY (SELECT * …) TO STDOUT WITH (FORMAT csv, HEADER)`, streamed to the file |
+| Query tab | the shown result, from memory |
+| Unsaved edits | not included; the export reads the database |
+| File | `~/Downloads/<table>-<unix time>.csv` (`/`, `:` and `\` become `_`), never over an existing file |
+| Progress | rows and MB every 150 ms; Stop cancels the query |
+| Stopped, failed, or window closed mid-export | the partial file is deleted |
+| Done | toast with the row count and Show in Finder, for 8 s |
+
 ## Structure
 Columns (name, type, nullable, default, primary key, foreign key, comment), indexes,
 constraints and triggers, read from pg_catalog / information_schema.

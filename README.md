@@ -47,8 +47,11 @@ ships as a single ~3.5 MB download.
   the slowest step highlighted and warnings for filters that discard most rows, row
   estimates that are far off, and sorts or hashes that spill to disk. Analyze rolls
   back the statement's changes, also inside a transaction you opened.
-- **Extras:** row detail panel, query history, statement console, CSV export to your Downloads folder,
-  quick open (⌘P), and dark and light themes.
+- **Export to CSV:** a table exports every row that matches its filters, in its sort
+  order, streamed straight to a file in Downloads, so millions of rows are fine. Progress
+  and a Stop button show while it runs. A query exports its result.
+- **Extras:** row detail panel, query history, statement console, quick open (⌘P), and
+  dark and light themes.
 
 ## Install
 

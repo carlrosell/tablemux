@@ -119,6 +119,8 @@ struct TableTab {
     details_buf: Vec<String>,
     /// Select the first row once data arrives (after following a foreign key).
     select_first: bool,
+    /// Rows and bytes written while a CSV export of the whole table runs.
+    export: Option<(u64, u64)>,
 }
 
 struct QueryTab {
@@ -209,6 +211,8 @@ struct Workspace {
     show_right: bool,
     dialog: Option<Dialog>,
     toast: Option<(String, bool, f64)>,
+    /// A file the toast offers to show in Finder.
+    toast_file: Option<PathBuf>,
     details_search: String,
     leave: bool,
     /// Names for the SQL editor's autocomplete.
@@ -422,6 +426,32 @@ thread_local! {
 
 thread_local! {
     static THEME_TOGGLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Where an export of `name` goes: Downloads (TABLEMUX_TEST_EXPORT_DIR when testing),
+/// named after the table and the time, never over an existing file.
+fn export_path(name: &str) -> Result<PathBuf, String> {
+    let dir = match std::env::var_os("TABLEMUX_TEST_EXPORT_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => dirs::download_dir().or_else(dirs::home_dir).ok_or("No Downloads folder")?,
+    };
+    let safe: String = name.chars().map(|c| if matches!(c, '/' | ':' | '\\') || c.is_control() { '_' } else { c }).collect();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut path = dir.join(format!("{safe}-{stamp}.csv"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{safe}-{stamp}-{n}.csv"));
+        n += 1;
+    }
+    Ok(path)
+}
+
+/// A path with the home folder as ~, for messages.
+fn shown_path(p: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|h| p.strip_prefix(h).ok().map(|r| r.to_path_buf())) {
+        Some(rel) => format!("~/{}", rel.display()),
+        None => p.display().to_string(),
+    }
 }
 
 /// Testing aid: runs TABLEMUX_TEST_SQL, or explains its first statement when
@@ -1272,6 +1302,7 @@ impl Workspace {
             show_right: true,
             dialog: None,
             toast: None,
+            toast_file: None,
             details_search: String::new(),
             leave: false,
             catalog: Catalog::default(),
@@ -1306,11 +1337,12 @@ impl Workspace {
     fn toast(&mut self, ctx: &egui::Context, msg: impl Into<String>, err: bool) {
         let now = ctx.input(|i| i.time);
         self.toast = Some((msg.into(), err, now + if err { 6.0 } else { 3.0 }));
+        self.toast_file = None;
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(resp) = self.db.rx.try_recv() {
-            if !matches!(resp, Resp::Log { .. }) {
+            if !matches!(resp, Resp::Log { .. } | Resp::ExportProgress { .. }) {
                 self.db.pending = self.db.pending.saturating_sub(1);
             }
             match resp {
@@ -1381,6 +1413,9 @@ impl Workspace {
                     }
                     if let Some((schema, table, filters)) = follow {
                         self.open_filtered(tab, schema, table, filters);
+                    }
+                    if test_export_once() {
+                        self.apply(ctx, vec![Act::ExportCsv(tab)]);
                     }
                 }
                 Resp::Structure { tab, result } => {
@@ -1469,6 +1504,32 @@ impl Workspace {
                         match result {
                             Ok(s) => q.sql = s,
                             Err(e) => q.error = Some(e),
+                        }
+                    }
+                }
+                Resp::ExportProgress { tab, rows, bytes } => {
+                    if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(tab) {
+                        if t.export.is_some() {
+                            t.export = Some((rows, bytes));
+                        }
+                    }
+                }
+                Resp::Export { tab, result } => {
+                    if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(tab) {
+                        t.export = None;
+                    }
+                    match result {
+                        Ok((path, rows)) => {
+                            let shown = shown_path(&path);
+                            self.toast(ctx, format!("Exported {} row{} to {shown}", group(rows as i64), if rows == 1 { "" } else { "s" }), false);
+                            if let Some(t) = &mut self.toast {
+                                t.2 += 5.0; // time to reach the button
+                            }
+                            self.toast_file = Some(path);
+                        }
+                        Err(e) => {
+                            let stopped = e == "Export stopped.";
+                            self.toast(ctx, e, !stopped);
                         }
                     }
                 }
@@ -1751,10 +1812,38 @@ impl Workspace {
                     self.db.send(Req::Schemas { show_system: self.conn.show_system_schemas });
                 }
                 Act::ExportCsv(id) => {
-                    let msg = self.export_csv(id);
-                    match msg {
-                        Ok(p) => self.toast(ctx, format!("Saved {p}"), false),
-                        Err(e) => self.toast(ctx, e, true),
+                    // a table: every matching row, streamed by the server; a query: its result
+                    let table = match self.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+                        Some(TabKind::Table(t)) if t.export.is_none() => {
+                            let wh = if t.applied_where.is_empty() { String::new() } else { format!(" WHERE {}", t.applied_where) };
+                            let order = t
+                                .sort
+                                .as_ref()
+                                .map(|(c, asc)| format!(" ORDER BY {} {}", ident(c), if *asc { "ASC" } else { "DESC" }))
+                                .unwrap_or_default();
+                            let select = test_slow_export(format!("SELECT * FROM {}{wh}{order}", qualified(&t.schema, &t.name)));
+                            Some((select, t.name.clone()))
+                        }
+                        Some(TabKind::Table(_)) => continue,
+                        _ => None,
+                    };
+                    match table {
+                        Some((select, name)) => match export_path(&name) {
+                            Ok(path) => {
+                                if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(id) {
+                                    t.export = Some((0, 0));
+                                }
+                                self.db.send(Req::Export { tab: id, select, path });
+                            }
+                            Err(e) => self.toast(ctx, e, true),
+                        },
+                        None => match self.export_csv(id) {
+                            Ok(p) => {
+                                self.toast(ctx, format!("Saved {}", shown_path(&p)), false);
+                                self.toast_file = Some(p);
+                            }
+                            Err(e) => self.toast(ctx, e, true),
+                        },
                     }
                 }
                 Act::Leave => self.leave = true,
@@ -1776,7 +1865,8 @@ impl Workspace {
         }
     }
 
-    fn export_csv(&self, id: u64) -> Result<String, String> {
+    /// Writes a query tab's result, which is already all in memory.
+    fn export_csv(&self, id: u64) -> Result<PathBuf, String> {
         let tab = self.tabs.iter().find(|t| t.id == id).ok_or("No tab")?;
         let (name, res) = match &tab.kind {
             TabKind::Table(t) => (t.name.clone(), &t.result),
@@ -1792,14 +1882,9 @@ impl Workspace {
             out.push_str(&r.iter().map(|v| sql::csv_field(v.as_deref())).collect::<Vec<_>>().join(","));
             out.push('\n');
         }
-        let dir = dirs::download_dir().or_else(dirs::home_dir).ok_or("No Downloads folder")?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = dir.join(format!("{name}-{stamp}.csv"));
+        let path = export_path(&name)?;
         std::fs::write(&path, out).map_err(|e| e.to_string())?;
-        Ok(path.display().to_string())
+        Ok(path)
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -3012,6 +3097,7 @@ impl Workspace {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        let mut reveal = false;
         egui::Area::new(egui::Id::new("toast"))
             .anchor(Align2::CENTER_BOTTOM, [0.0, -60.0])
             .order(egui::Order::Foreground)
@@ -3030,9 +3116,20 @@ impl Workspace {
                             ui.painter().circle_filled(r.center(), 8.0, alpha(color, 40));
                             paint_icon(ui.painter(), r.shrink(4.0), if *err { Icon::Close } else { Icon::Check }, color);
                             ui.label(RichText::new(msg.as_str()).size(12.5).color(theme.text));
+                            if let Some(path) = &self.toast_file {
+                                ui.add_space(6.0);
+                                if button(ui, theme, Kind::Secondary, None, "Show in Finder", None).clicked() {
+                                    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+                                    reveal = true;
+                                }
+                            }
                         });
                     });
             });
+        if reveal {
+            self.toast = None;
+            self.toast_file = None;
+        }
     }
 }
 
@@ -3128,6 +3225,21 @@ fn grid_nav(ctx: &egui::Context, g: &mut GridState, rows: usize, cols: usize) {
 /// Testing aid: TABLEMUX_TEST_FOLLOW follows a link from the focused row of the first table
 /// that loads, once: a column name follows its foreign key, "<table" opens `table`'s rows
 /// that reference this one.
+/// Testing aid: TABLEMUX_TEST_EXPORT exports the first table once it loads; "slow"
+/// sleeps a little per row so the progress can be seen.
+fn test_export_once() -> bool {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    std::env::var_os("TABLEMUX_TEST_EXPORT").is_some() && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn test_slow_export(select: String) -> String {
+    if std::env::var("TABLEMUX_TEST_EXPORT").as_deref() == Ok("slow") {
+        format!("SELECT e.* FROM ({select}) e WHERE pg_sleep(0.0005)::text = ''")
+    } else {
+        select
+    }
+}
+
 fn test_follow(t: &TableTab) -> Option<(String, String, Vec<Filter>)> {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let spec = std::env::var("TABLEMUX_TEST_FOLLOW").ok()?;
@@ -3229,6 +3341,7 @@ impl TableTab {
             details_rows: Vec::new(),
             details_buf: Vec::new(),
             select_first: false,
+            export: None,
         }
     }
 
@@ -3620,8 +3733,32 @@ fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, 
                 t.filters.push(Filter::default());
             }
         }
-        if icon_button_sized(ui, theme, Icon::Export, "Export this page as CSV to Downloads", 28.0, false).clicked() {
-            acts.push(Act::ExportCsv(id));
+        if let Some((rows, bytes)) = t.export {
+            // laid out right to left: stop, progress, spinner
+            if icon_button_sized(ui, theme, Icon::Stop, "Stop the export", 28.0, false).clicked() {
+                acts.push(Act::Cancel);
+            }
+            ui.add_space(4.0);
+            let mb = bytes as f64 / 1_048_576.0;
+            let full = format!("Exporting {} rows · {mb:.1} MB", group(rows as i64));
+            // as much as fits next to the pager; the rest on hover
+            let room = ui.available_width() - 60.0;
+            let width = |s: &str| s.chars().count() as f32 * 6.7;
+            let text = [full.clone(), format!("{} rows", group(rows as i64))].into_iter().find(|t| width(t) <= room);
+            if let Some(t) = text {
+                ui.label(RichText::new(t).monospace().size(11.0).color(theme.muted)).on_hover_text(&full);
+                ui.add_space(4.0);
+            }
+            ui.add(egui::Spinner::new().size(14.0).color(theme.accent)).on_hover_text(&full);
+        } else {
+            let tip = if t.applied_where.is_empty() {
+                "Export every row as CSV to Downloads"
+            } else {
+                "Export every row that matches the filters as CSV to Downloads"
+            };
+            if icon_button_sized(ui, theme, Icon::Export, tip, 28.0, false).clicked() {
+                acts.push(Act::ExportCsv(id));
+            }
         }
         if icon_button_sized(ui, theme, Icon::Refresh, "Reload  ⌘R", 28.0, false).clicked() {
             acts.push(Act::LoadData(id));
