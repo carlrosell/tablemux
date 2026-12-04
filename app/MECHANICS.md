@@ -63,6 +63,24 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | Stopped, failed, or window closed mid-export | the partial file is deleted |
 | Done | toast with the row count and Show in Finder, for 8 s |
 
+## Import
+| Rule | Value |
+|---|---|
+| Start | a table tab's import button (file picker, opens in Downloads) or a file dropped on the window while a table tab is open |
+| Separator | comma, semicolon, tab or pipe: the one that splits the first 20 records into the same number of values (more than one) |
+| Header | on when a value in the first row names a table column, or the first row has no numbers where the second has some; can be switched |
+| Column matching | by name, ignoring case, spaces and punctuation ("Customer ID" = customer_id); without a header, by position; each table column once |
+| Never offered | generated columns |
+| Required | NOT NULL columns without a default (identity columns aside) must get a file column |
+| Values | empty and unquoted = NULL, `""` = empty text; missing trailing values = NULL; extra values ignored; a UTF-8 BOM is skipped |
+| Encoding | UTF-8 only; other files are refused before importing |
+| Preview | the first 5 data rows, from the first 256 KB of the file |
+| Method | `COPY "schema"."table" (columns) FROM STDIN WITH (FORMAT csv)`, the file re-written on the fly with only the chosen columns |
+| Atomic | one statement: a failure or Stop keeps none of the rows |
+| Progress | rows and percent of the file every 150 ms; Stop aborts the COPY |
+| Error | the server's message plus the data row and column it was about; the form reopens with it |
+| Done | toast with the row count; the table reloads |
+
 ## Structure
 Columns (name, type, nullable, default, primary key, foreign key, comment), indexes,
 constraints and triggers, read from pg_catalog / information_schema.

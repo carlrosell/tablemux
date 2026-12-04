@@ -50,6 +50,10 @@ ships as a single ~3.5 MB download.
 - **Export to CSV:** a table exports every row that matches its filters, in its sort
   order, streamed straight to a file in Downloads, so millions of rows are fine. Progress
   and a Stop button show while it runs. A query exports its result.
+- **Import from CSV:** drop a CSV file on a table, or use its import button. TableMux
+  guesses the separator and header, matches the file's columns to the table's by name,
+  and shows the first rows as they will land. The file streams in with `COPY` as one
+  statement, so a bad row changes nothing, and the error names that row.
 - **Server activity:** a live list of every session on the server, refreshed every two
   seconds on a connection of its own: who is running what, for how long, and which
   session is blocking which. Cancel a running query or kill a session (after a
@@ -200,6 +204,7 @@ architectures on every push and attaches them to each published release.
 | `app/src/db.rs` | PostgreSQL connection, catalog queries, paging and saving |
 | `app/src/grid.rs` | The data grid |
 | `app/src/sql.rs` | Statement splitting, highlighting, filter SQL, CSV |
+| `app/src/import.rs` | CSV import: reading, guessing, column matching, streaming |
 | `app/src/model.rs` | Saved connections and preferences |
 | `app/src/tunnel.rs` | SSH tunnels through the system `ssh` |
 | `app/src/update.rs` | In-app updates from GitHub Releases |

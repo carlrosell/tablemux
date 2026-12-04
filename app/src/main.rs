@@ -4,6 +4,7 @@ mod complete;
 mod db;
 mod grid;
 mod history;
+mod import;
 mod icon;
 mod model;
 mod plan;

@@ -318,6 +318,7 @@ pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
+    Import,
     PanelLeft,
     PanelRight,
     PanelBottom,
@@ -485,6 +486,12 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             line(pt(-0.24, 0.0), pt(0.24, 0.0));
             line(pt(-0.1, 0.26), pt(0.1, 0.26));
         }
+        Icon::Import => {
+            line(pt(0.0, -0.36), pt(0.0, 0.14));
+            line(pt(-0.18, -0.04), pt(0.0, 0.14));
+            line(pt(0.18, -0.04), pt(0.0, 0.14));
+            p.add(egui::Shape::line(vec![pt(-0.34, 0.0), pt(-0.34, 0.36), pt(0.34, 0.36), pt(0.34, 0.0)], st));
+        }
         Icon::Export => {
             line(pt(0.0, -0.36), pt(0.0, 0.14));
             line(pt(-0.18, -0.18), pt(0.0, -0.36));
@@ -607,12 +614,13 @@ pub fn button(ui: &mut Ui, theme: &Theme, kind: Kind, icon: Option<Icon>, text: 
     let hovered = resp.hovered() && enabled;
     let fill = if hovered { bg_hover } else { bg };
     let p = ui.painter();
-    let fill = if enabled { fill } else { fill.gamma_multiply(0.5) };
+    // a disabled ui already paints at half strength, so the colors stay as they are
     p.rect_filled(rect, CornerRadius::same(7), fill);
     if border != Color32::TRANSPARENT {
         p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, border), StrokeKind::Inside);
     }
-    let fg = if !enabled {
+    let filled = matches!(kind, Kind::Primary | Kind::Danger);
+    let fg = if !enabled && !filled {
         theme.faint
     } else if kind == Kind::Ghost && hovered {
         theme.text

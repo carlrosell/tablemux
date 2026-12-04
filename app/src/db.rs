@@ -6,6 +6,7 @@ use crate::tunnel::Tunnel;
 use eframe::egui;
 use postgres::{Client, Config, NoTls, SimpleQueryMessage};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,10 +63,13 @@ pub struct Item {
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
-    #[allow(dead_code)]
     pub not_null: bool,
     pub default: String,
     pub primary: bool,
+    /// GENERATED … AS IDENTITY: filled in when left out.
+    pub identity: bool,
+    /// GENERATED ALWAYS AS (…) STORED: computed, never written.
+    pub generated: bool,
 }
 
 /// A foreign key seen from one table: `columns` of this table match `other_columns` of
@@ -131,6 +135,8 @@ pub enum Req {
     Explain { tab: u64, sql: String, analyze: bool },
     /// Streams every row of `select` to a CSV file with COPY, so the rows never sit in memory.
     Export { tab: u64, select: String, path: std::path::PathBuf },
+    /// Streams a CSV file into a table with COPY, in one statement.
+    Import { tab: u64, schema: String, table: String, spec: crate::import::Spec },
     /// The sessions connected to the server (pg_stat_activity), without this one.
     Activity,
     /// Cancel a session's running query, or with `terminate` end the session.
@@ -226,6 +232,10 @@ pub enum Resp {
     ExportProgress { tab: u64, rows: u64, bytes: u64 },
     /// The file and its number of rows.
     Export { tab: u64, result: Result<(std::path::PathBuf, u64), String> },
+    /// Rows sent and bytes of the file read; sent while an import runs.
+    ImportProgress { tab: u64, rows: u64, bytes: u64 },
+    /// The number of rows imported.
+    Import { tab: u64, result: Result<u64, String> },
     Activity(Result<Vec<Session>, String>),
     /// `Ok(false)`: the session had already gone (or had nothing to cancel).
     Signal { pid: i32, terminate: bool, result: Result<bool, String> },
@@ -242,10 +252,13 @@ pub struct DbHandle {
     pub pending: usize,
     /// The file an export is writing, so closing the workspace can stop it and remove it.
     exporting: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Set to stop a running import.
+    stop: Arc<AtomicBool>,
 }
 
 impl Drop for DbHandle {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let file = self.exporting.lock().ok().and_then(|mut g| g.take());
         if let Some(path) = file {
             self.cancel();
@@ -262,8 +275,10 @@ impl DbHandle {
         let cancel2 = cancel.clone();
         let exporting: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
         let exporting2 = exporting.clone();
-        std::thread::spawn(move || worker(conn, worker_rx, worker_tx, cancel2, exporting2, ctx));
-        DbHandle { tx, rx, cancel, pending: 1, exporting }
+        let stop: Arc<AtomicBool> = Arc::default();
+        let stop2 = stop.clone();
+        std::thread::spawn(move || worker(conn, worker_rx, worker_tx, cancel2, exporting2, stop2, ctx));
+        DbHandle { tx, rx, cancel, pending: 1, exporting, stop }
     }
 
     pub fn send(&mut self, r: Req) {
@@ -271,7 +286,9 @@ impl DbHandle {
         let _ = self.tx.send(r);
     }
 
+    /// Stops the running query, export or import.
     pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Ok(g) = self.cancel.lock() {
             if let Some(f) = g.as_ref() {
                 f();
@@ -500,6 +517,28 @@ fn simple(client: &mut Client, sql: &str) -> Result<Vec<QueryResult>, String> {
     Ok(out)
 }
 
+/// An import's error: the server's message with the row it was about, or "stopped".
+fn import_err(e: &postgres::Error) -> String {
+    let msg = fmt_err_ref(e);
+    if msg.contains("canceling statement due to user request") {
+        return crate::import::STOPPED.into();
+    }
+    // "COPY people, line 41, column email: \"x\"": line n is the nth row sent
+    let place = e.as_db_error().and_then(|d| d.where_()).and_then(|w| {
+        let rest = w.split(", line ").nth(1)?;
+        let (n, after) = rest.split_once(|c: char| !c.is_ascii_digit()).unwrap_or((rest, ""));
+        let col = after.strip_prefix(" column ").map(|c| c.split(':').next().unwrap_or(c).to_string());
+        Some(match col {
+            Some(c) => format!("Row {n} of the file's data, column {c}."),
+            None => format!("Row {n} of the file's data."),
+        })
+    });
+    match place {
+        Some(p) => format!("{msg}\n{p} Nothing was imported."),
+        None => format!("{msg}\nNothing was imported."),
+    }
+}
+
 /// A COPY stream's read error: the server's message, or "stopped" after a cancel.
 fn copy_err(e: std::io::Error) -> String {
     let msg = match e.get_ref().and_then(|inner| inner.downcast_ref::<postgres::Error>()) {
@@ -531,6 +570,9 @@ struct Worker {
     tunnel: Option<Tunnel>,
     cancel: Arc<Mutex<Option<CancelFn>>>,
     exporting: Arc<Mutex<Option<std::path::PathBuf>>>,
+    stop: Arc<AtomicBool>,
+    /// server_version_num, 0 when unknown.
+    server_num: i32,
     tx: Sender<Resp>,
     ctx: egui::Context,
 }
@@ -643,6 +685,7 @@ impl Worker {
                 }
                 Resp::Export { tab, result }
             }
+            Req::Import { tab, schema, table, spec } => Resp::Import { tab, result: self.import(tab, &schema, &table, &spec) },
             Req::Data { tab, req } => Resp::Data { tab, result: self.data(req) },
             Req::Structure { tab, schema, table } => Resp::Structure { tab, result: self.structure(&schema, &table) },
             Req::Run { tab, statements } => {
@@ -774,6 +817,53 @@ impl Worker {
         }
     }
 
+    fn import(&mut self, tab: u64, schema: &str, table: &str, spec: &crate::import::Spec) -> Result<u64, String> {
+        self.stop.store(false, Ordering::Relaxed);
+        let copy = spec.copy_sql(schema, table);
+        let file = std::fs::File::open(&spec.path).map_err(|e| format!("Couldn't open {}: {e}", spec.path.display()))?;
+        let started = Instant::now();
+        let (tx, ctx, stop) = (self.tx.clone(), self.ctx.clone(), self.stop.clone());
+        let log = |ok: bool| {
+            let _ = tx.send(Resp::Log { sql: copy.clone(), ms: started.elapsed().as_millis(), ok });
+        };
+        let mut writer = match self.client.copy_in(&copy) {
+            Ok(w) => w,
+            Err(e) => {
+                log(false);
+                return Err(fmt_err(e));
+            }
+        };
+        let mut last = Instant::now();
+        let sent = {
+            let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut writer);
+            let r = crate::import::stream(spec, std::io::BufReader::new(file), &mut out, &stop, |rows, bytes| {
+                if last.elapsed() >= Duration::from_millis(150) {
+                    last = Instant::now();
+                    let _ = tx.send(Resp::ImportProgress { tab, rows, bytes });
+                    ctx.request_repaint();
+                }
+            });
+            r.and_then(|n| std::io::Write::flush(&mut out).map(|()| n).map_err(|e| e.to_string()))
+        };
+        let result = match sent {
+            // finishing is what commits; an error the server raised mid-stream shows up here
+            Ok(_) => writer.finish().map_err(|e| import_err(&e)),
+            Err(e) => {
+                // dropping the writer unfinished aborts the COPY, so nothing is kept
+                drop(writer);
+                let stopped = stop.load(Ordering::Relaxed);
+                // a write error carries the server's reason
+                Err(if stopped { crate::import::STOPPED.into() } else { e })
+            }
+        };
+        if result.is_err() && !self.client.is_closed() {
+            // make sure no aborted transaction is left behind
+            let _ = self.client.simple_query("SELECT 1");
+        }
+        log(result.is_ok());
+        result
+    }
+
     fn explain(&mut self, sql: &str, analyze: bool) -> Result<crate::plan::Plan, String> {
         if !analyze {
             let r = self.q(&format!("EXPLAIN (FORMAT JSON) {sql}"))?;
@@ -808,10 +898,14 @@ impl Worker {
 
     fn meta(&mut self, schema: &str, table: &str) -> Result<TableMeta, String> {
         let rc = regclass(schema, table);
+        // identity columns came in PostgreSQL 10, generated ones in 12
+        let identity = if self.server_num >= 100000 { "a.attidentity <> ''" } else { "false" };
+        let generated = if self.server_num >= 120000 { "a.attgenerated <> ''" } else { "false" };
         let sql = format!(
             "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull::text, \
              COALESCE(pg_catalog.pg_get_expr(d.adbin, d.adrelid), ''), \
-             EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey))::text \
+             EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey))::text, \
+             ({identity})::text, ({generated})::text \
              FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
              WHERE a.attrelid = {rc} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         );
@@ -832,6 +926,8 @@ impl Worker {
                         not_null: g(2) == "true",
                         default: g(3),
                         primary: g(4) == "true",
+                        identity: g(5) == "true",
+                        generated: g(6) == "true",
                     }
                 })
                 .collect(),
@@ -1002,6 +1098,7 @@ fn worker(
     tx: Sender<Resp>,
     cancel: Arc<Mutex<Option<CancelFn>>>,
     exporting: Arc<Mutex<Option<std::path::PathBuf>>>,
+    stop: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
     let (client, cancel_fn, tunnel) = match open(&conn) {
@@ -1015,10 +1112,14 @@ fn worker(
     if let Ok(mut g) = cancel.lock() {
         *g = Some(cancel_fn);
     }
-    let mut w = Worker { conn: conn.clone(), client, tunnel, cancel, exporting, tx: tx.clone(), ctx: ctx.clone() };
+    let mut w = Worker { conn: conn.clone(), client, tunnel, cancel, exporting, stop, server_num: 0, tx: tx.clone(), ctx: ctx.clone() };
     if !conn.startup_commands.trim().is_empty() {
         let _ = w.q(&conn.startup_commands);
     }
+    w.server_num = simple(&mut w.client, "SHOW server_version_num")
+        .ok()
+        .and_then(|r| r.into_iter().next()?.rows.into_iter().next()?.into_iter().next()??.parse().ok())
+        .unwrap_or(0);
     let version = server_version(&mut w.client).unwrap_or_default();
     let _ = tx.send(Resp::Connected { version });
     w.ctx.request_repaint();
@@ -1203,6 +1304,101 @@ mod live_tests {
         }
         assert!(!dir.join("bad.csv").exists());
         h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_export".into()] });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn live_import_streams_and_keeps_nothing_on_failure() {
+        let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        assert!(matches!(wait(&h), Resp::Connected { .. }));
+        let query = |h: &mut DbHandle, sql: &str| -> Vec<Option<String>> {
+            h.send(Req::Run { tab: 1, statements: vec![sql.into()] });
+            match wait(h) {
+                Resp::Run { results, error: None, .. } => results[0].rows[0].clone(),
+                Resp::Run { error, .. } => panic!("{error:?}"),
+                _ => panic!(),
+            }
+        };
+        h.send(Req::Batch {
+            tab: 1,
+            statements: vec![
+                "DROP TABLE IF EXISTS tc_import".into(),
+                "CREATE TABLE tc_import (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email text NOT NULL, note text, n int, twice int GENERATED ALWAYS AS (n * 2) STORED)".into(),
+            ],
+        });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
+        h.send(Req::Data { tab: 1, req: DataRequest { schema: "public".into(), table: "tc_import".into(), where_sql: String::new(), order_sql: String::new(), limit: 1, offset: 0, count: false } });
+        let columns = match wait(&h) {
+            Resp::Data { result: Ok((_, m, ..)), .. } => m.columns,
+            _ => panic!("no table"),
+        };
+        let flags: Vec<(bool, bool)> = columns.iter().map(|c| (c.identity, c.generated)).collect();
+        assert_eq!(flags, [(true, false), (false, false), (false, false), (false, false), (false, true)]);
+
+        // 200,000 rows: semicolons, a header in another order, NULLs, empty text and line breaks
+        let dir = std::env::temp_dir().join(format!("tc-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.csv");
+        let mut text = String::from("N;Note;E-mail;ignored\n");
+        for i in 1..=200_000 {
+            let note = match i % 4 {
+                0 => String::new(),
+                1 => "\"\"".into(),
+                2 => format!("\"line\nbreak; \"\"{i}\"\"\""),
+                _ => format!("note {i}"),
+            };
+            text.push_str(&format!("{i};{note};user{i}@example.com;x\n"));
+        }
+        std::fs::write(&good, &text).unwrap();
+        let form = crate::import::Form::open(&good, columns.clone()).unwrap();
+        assert!(form.problems().is_empty(), "{:?}", form.problems());
+        let started = Instant::now();
+        h.send(Req::Import { tab: 1, schema: "public".into(), table: "tc_import".into(), spec: form.spec() });
+        let mut progress = 0;
+        let rows = loop {
+            match h.rx.recv_timeout(Duration::from_secs(60)).expect("no answer") {
+                Resp::ImportProgress { .. } => progress += 1,
+                Resp::Import { result, .. } => break result.unwrap(),
+                _ => {}
+            }
+        };
+        eprintln!("import: {} bytes in {:?}, {progress} progress messages", text.len(), started.elapsed());
+        assert_eq!(rows, 200_000);
+        let counts = query(&mut h, "SELECT count(*), count(note), count(*) FILTER (WHERE note = ''), sum(twice), max(id) FROM tc_import");
+        let counts: Vec<String> = counts.into_iter().map(|v| v.unwrap_or_default()).collect();
+        assert_eq!(counts, ["200000", "150000", "50000", "40000200000", "200000"]);
+        let row = query(&mut h, "SELECT note, email FROM tc_import WHERE n = 6");
+        assert_eq!(row, [Some("line\nbreak; \"6\"".into()), Some("user6@example.com".into())]);
+
+        // a bad value: its row is named and nothing goes in
+        let bad = dir.join("bad.csv");
+        std::fs::write(&bad, "n,email\n1,a@x\n2,b@x\nthree,c@x\n4,d@x\n").unwrap();
+        let form = crate::import::Form::open(&bad, columns.clone()).unwrap();
+        h.send(Req::Import { tab: 1, schema: "public".into(), table: "tc_import".into(), spec: form.spec() });
+        let err = loop {
+            if let Resp::Import { result, .. } = wait(&h) {
+                break result.unwrap_err();
+            }
+        };
+        assert!(err.contains("three") && err.contains("Row 3 of the file's data, column n.") && err.contains("Nothing was imported."), "{err}");
+        assert_eq!(query(&mut h, "SELECT count(*) FROM tc_import")[0].as_deref(), Some("200000"));
+
+        // stopping halfway keeps nothing either, and the connection carries on
+        let form = crate::import::Form::open(&good, columns).unwrap();
+        h.send(Req::Import { tab: 1, schema: "public".into(), table: "tc_import".into(), spec: form.spec() });
+        let err = loop {
+            match h.rx.recv_timeout(Duration::from_secs(60)).expect("no answer") {
+                Resp::ImportProgress { rows, .. } if rows > 0 => h.cancel(),
+                Resp::Import { result, .. } => break result.unwrap_err(),
+                _ => {}
+            }
+        };
+        assert_eq!(err, crate::import::STOPPED);
+        assert_eq!(query(&mut h, "SELECT count(*) FROM tc_import")[0].as_deref(), Some("200000"));
+
+        h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_import".into()] });
         assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -5,6 +5,7 @@ use crate::complete::{self, Catalog};
 use crate::db::{self, DataRequest, DbHandle, ForeignKey, Item, ItemKind, QueryResult, Req, Resp, Structure, TableMeta};
 use crate::grid::{Cell, Grid, GridCol, GridEvent, GridState, Mark};
 use crate::history::{self, History};
+use crate::import;
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
 use crate::update::{self, Updater};
 use crate::sql::{self, ident, literal, qualified, ColumnDef, Filter, FilterOp, IndexDef};
@@ -123,6 +124,10 @@ struct TableTab {
     select_first: bool,
     /// Rows and bytes written while a CSV export of the whole table runs.
     export: Option<(u64, u64)>,
+    /// Rows sent, bytes read and the file's size while a CSV import runs.
+    import: Option<(u64, u64, u64)>,
+    /// The import form, kept while it runs so a failure can reopen it.
+    import_form: Option<Box<import::Form>>,
 }
 
 struct QueryTab {
@@ -186,6 +191,8 @@ enum Dialog {
     ClearHistory,
     /// Confirm ending a session from the activity tab `tab`.
     Kill { tab: u64, session: db::Session },
+    /// Choose how a CSV file goes into the table of tab `tab`.
+    Import { tab: u64, schema: String, table: String, form: Box<import::Form>, error: Option<String> },
     OpenAnything { filter: String },
 }
 
@@ -246,6 +253,8 @@ enum Act {
     Schema(String),
     RefreshItems,
     ExportCsv(u64),
+    /// Import a CSV file into the table of tab `tab`; without `path`, ask for one.
+    ImportCsv { tab: u64, path: Option<PathBuf> },
     Leave,
     Databases,
     /// Open (or show) the Server activity tab.
@@ -1480,6 +1489,9 @@ impl Workspace {
                     if test_export_once() {
                         self.apply(ctx, vec![Act::ExportCsv(tab)]);
                     }
+                    if let Some(path) = test_import_once() {
+                        self.apply(ctx, vec![Act::ImportCsv { tab, path: Some(path) }]);
+                    }
                 }
                 Resp::Structure { tab, result } => {
                     let mut test_dialog = None;
@@ -1594,6 +1606,40 @@ impl Workspace {
                             let stopped = e == "Export stopped.";
                             self.toast(ctx, e, !stopped);
                         }
+                    }
+                }
+                Resp::ImportProgress { tab, rows, bytes } => {
+                    if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(tab) {
+                        if let Some(p) = &mut t.import {
+                            *p = (rows, bytes, p.2);
+                        }
+                    }
+                }
+                Resp::Import { tab, result } => {
+                    let mut name = String::new();
+                    let mut form = None;
+                    if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tab_mut(tab) {
+                        t.import = None;
+                        form = t.import_form.take();
+                        name = t.name.clone();
+                    }
+                    match result {
+                        Ok(rows) => {
+                            self.toast(ctx, format!("Imported {} row{} into {name}", group(rows as i64), if rows == 1 { "" } else { "s" }), false);
+                            self.apply(ctx, vec![Act::LoadData(tab)]);
+                        }
+                        Err(e) if e == import::STOPPED => self.toast(ctx, "Import stopped. Nothing was imported.", false),
+                        Err(e) => match form {
+                            // back to the form, with the reason, to fix and try again
+                            Some(form) if self.dialog.is_none() => {
+                                let (schema, table) = match self.tab_mut(tab).map(|t| &t.kind) {
+                                    Some(TabKind::Table(t)) => (t.schema.clone(), t.name.clone()),
+                                    _ => Default::default(),
+                                };
+                                self.dialog = Some(Dialog::Import { tab, schema, table, form, error: Some(e) });
+                            }
+                            _ => self.toast(ctx, e, true),
+                        },
                     }
                 }
                 Resp::Explain { tab, result } => {
@@ -1908,6 +1954,27 @@ impl Workspace {
                         },
                     }
                 }
+                Act::ImportCsv { tab: id, path } => {
+                    let found = match self.tab_mut(id).map(|t| &t.kind) {
+                        Some(TabKind::Table(t)) if t.import.is_some() || t.export.is_some() => continue,
+                        Some(TabKind::Table(t)) if t.kind != ItemKind::Table => Err("Only tables take imported rows.".to_string()),
+                        Some(TabKind::Table(t)) if t.meta.columns.is_empty() => Err("Wait for the table to load, then try again.".to_string()),
+                        Some(TabKind::Table(t)) => Ok((t.schema.clone(), t.name.clone(), t.meta.columns.clone())),
+                        _ => Err("Open a table to import a CSV file into it.".to_string()),
+                    };
+                    let (schema, table, columns) = match found {
+                        Ok(x) => x,
+                        Err(e) => {
+                            self.toast(ctx, e, true);
+                            continue;
+                        }
+                    };
+                    let Some(path) = path.or_else(pick_csv) else { continue };
+                    match import::Form::open(&path, columns) {
+                        Ok(form) => self.dialog = Some(Dialog::Import { tab: id, schema, table, form: Box::new(form), error: None }),
+                        Err(e) => self.toast(ctx, e, true),
+                    }
+                }
                 Act::Leave => self.leave = true,
                 Act::Databases => {
                     self.dialog = Some(Dialog::Databases { list: None, filter: String::new() });
@@ -2121,12 +2188,44 @@ impl Workspace {
                 }
             }
         }
+        // a file dropped on the window goes into the open table
+        let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+        if let Some(path) = dropped {
+            match active_id {
+                Some(tab) if self.dialog.is_none() => acts.push(Act::ImportCsv { tab, path: Some(path) }),
+                Some(_) => {} // a dialog is open
+                None => acts.push(Act::Toast("Open a table to import a CSV file into it.".into(), true)),
+            }
+        }
         self.apply(ctx, acts);
     }
 
     // ------------------------------------------------------------- drawing
 
+    /// While a file is dragged over the window, says where it would go.
+    fn draw_drop_hint(&self, ctx: &egui::Context, theme: &Theme) {
+        // TABLEMUX_TEST_DROP_HINT shows it without a drag, for testing
+        if !ctx.input(|i| !i.raw.hovered_files.is_empty()) && std::env::var_os("TABLEMUX_TEST_DROP_HINT").is_none() {
+            return;
+        }
+        let target = self.active.and_then(|a| match &self.tabs[a].kind {
+            TabKind::Table(t) if t.kind == ItemKind::Table => Some(t.name.clone()),
+            _ => None,
+        });
+        let rect = ctx.screen_rect().shrink(10.0);
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-hint")));
+        p.rect_filled(rect, CornerRadius::same(14), alpha(theme.window_bg, 225));
+        p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Inside);
+        let (title, sub) = match &target {
+            Some(t) => (format!("Drop to import into {t}"), "CSV files with or without a header row".to_string()),
+            None => ("Open a table first".to_string(), "Then drop the CSV file on it to import its rows".to_string()),
+        };
+        p.text(rect.center() - egui::vec2(0.0, 12.0), Align2::CENTER_CENTER, title, egui::FontId::proportional(20.0), theme.text);
+        p.text(rect.center() + egui::vec2(0.0, 16.0), Align2::CENTER_CENTER, sub, egui::FontId::proportional(13.0), theme.muted);
+    }
+
     fn draw(&mut self, ctx: &egui::Context, theme: &Theme) {
+        self.draw_drop_hint(ctx, theme);
         let mut acts: Vec<Act> = Vec::new();
         self.draw_toolbar(ctx, theme, &mut acts);
 
@@ -2881,10 +2980,13 @@ impl Workspace {
         if matches!(self.dialog, Some(Dialog::Kill { .. })) {
             return self.draw_kill(ctx, theme);
         }
+        if matches!(self.dialog, Some(Dialog::Import { .. })) {
+            return self.draw_import(ctx, theme);
+        }
         let Some(d) = &mut self.dialog else { return };
         let mut close = false;
         match d {
-            Dialog::ClearHistory | Dialog::Kill { .. } => {}
+            Dialog::ClearHistory | Dialog::Kill { .. } | Dialog::Import { .. } => {}
             Dialog::Confirm { title, message, statements, drop_item, tab } => {
                 modal("confirm", theme).show(ctx, |ui| {
                     ui.set_width(440.0);
@@ -3353,6 +3455,153 @@ impl Workspace {
         }
     }
 
+    fn draw_import(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(Dialog::Import { tab, schema, table, form, error }) = &mut self.dialog else { return };
+        let mut close = false;
+        let mut start = std::env::var_os("TABLEMUX_TEST_IMPORT_RUN").is_some() && error.is_none();
+        let mut sep_change = None;
+        let problems = form.problems();
+        modal("import", theme).show(ctx, |ui| {
+            ui.set_width(700.0);
+            let sub = format!("{} · {}", form.sample.name(), import::size_label(form.sample.size));
+            modal_title(ui, theme, &format!("Import into {table}"), &sub);
+            ui.horizontal(|ui| {
+                let mut sep = form.sample.sep;
+                if segmented(ui, theme, &mut sep, &import::SEPARATORS) {
+                    sep_change = Some(sep);
+                }
+                ui.add_space(14.0);
+                let mut header = form.header;
+                if ui.checkbox(&mut header, RichText::new("First row has column names").color(theme.muted)).changed() {
+                    form.set_header(header);
+                }
+            });
+
+            // each file column, its first value, and where it goes
+            ui.add_space(16.0);
+            ui.label(section_label("Columns", theme));
+            ui.add_space(6.0);
+            let names = form.file_columns();
+            let first = form.data().first().cloned().unwrap_or_default();
+            let targets = form.targets();
+            let fixed = |ui: &mut egui::Ui, w: f32, text: RichText| {
+                ui.allocate_ui_with_layout(egui::vec2(w, 26.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_width(w);
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            };
+            egui::ScrollArea::vertical().id_salt("import-map").max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        fixed(ui, 210.0, RichText::new(name).size(13.0).color(theme.text));
+                        let sample = match first.get(i).map(import::Field::text) {
+                            Some(Some(v)) => RichText::new(v.replace(['\n', '\r'], " ")).monospace().size(11.5).color(theme.muted),
+                            _ => RichText::new("NULL").monospace().size(11.5).italics().color(theme.null_text),
+                        };
+                        fixed(ui, 190.0, sample);
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), Sense::hover());
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "→", egui::FontId::proportional(14.0), theme.faint);
+                        let current = form.map.get(i).copied().flatten();
+                        let shown = match current {
+                            Some(j) => RichText::new(&form.columns[j].name).color(theme.text),
+                            None => RichText::new("Skip").color(theme.faint),
+                        };
+                        egui::ComboBox::from_id_salt(("import-col", i)).selected_text(shown).width(220.0).height(320.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(current.is_none(), "Skip").clicked() {
+                                form.map[i] = None;
+                            }
+                            for &j in &targets {
+                                let c = &form.columns[j];
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(&c.name, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(13.0), color: theme.text, ..Default::default() });
+                                job.append(&format!("  {}", c.data_type), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(11.5), color: theme.faint, ..Default::default() });
+                                if ui.selectable_label(current == Some(j), job).clicked() {
+                                    form.map[i] = Some(j);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+
+            // the first rows as they will land
+            let cols: Vec<(usize, String)> = form.map.iter().enumerate().filter_map(|(i, m)| m.map(|j| (i, form.columns[j].name.clone()))).collect();
+            let rows: Vec<_> = form.data().iter().take(5).cloned().collect();
+            if !cols.is_empty() && !rows.is_empty() {
+                ui.add_space(16.0);
+                ui.label(section_label("Preview", theme));
+                ui.add_space(6.0);
+                Frame::new().fill(theme.input_bg).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).stroke(Stroke::new(1.0_f32, theme.grid_line)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::horizontal().id_salt("import-preview").show(ui, |ui| {
+                        egui::Grid::new("import-preview-grid").striped(false).spacing([22.0, 5.0]).show(ui, |ui| {
+                            for (_, c) in &cols {
+                                ui.label(RichText::new(c).size(11.5).strong().color(theme.muted));
+                            }
+                            ui.end_row();
+                            for rec in &rows {
+                                for (i, _) in &cols {
+                                    match rec.get(*i).map(import::Field::text) {
+                                        Some(Some(v)) => ui.label(RichText::new(short(&v.replace(['\n', '\r'], " "), 28)).monospace().size(11.5).color(theme.text)),
+                                        _ => ui.label(RichText::new("NULL").monospace().size(11.5).italics().color(theme.null_text)),
+                                    };
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+            }
+
+            ui.add_space(12.0);
+            for p in &problems {
+                ui.label(RichText::new(p).size(12.0).color(theme.error));
+            }
+            if let Some(e) = error.as_ref() {
+                ui.add_space(4.0);
+                error_box(ui, theme, e);
+            }
+            if problems.is_empty() && error.is_none() {
+                ui.label(RichText::new("The rows go in as one statement: if one fails, nothing is imported.").size(12.0).color(theme.faint));
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(problems.is_empty(), |ui| {
+                        if button(ui, theme, Kind::Primary, None, "Import", None).clicked() {
+                            start = true;
+                        }
+                    });
+                    if button(ui, theme, Kind::Ghost, None, "Cancel", None).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if let Some(sep) = sep_change {
+            match form.set_separator(sep) {
+                Ok(()) => *error = None,
+                Err(e) => *error = Some(e),
+            }
+        }
+        if start && problems.is_empty() {
+            let spec = form.spec();
+            let size = spec.size;
+            self.db.send(Req::Import { tab: *tab, schema: schema.clone(), table: table.clone(), spec });
+            let tab = *tab;
+            if let Some(Dialog::Import { form, .. }) = self.dialog.take() {
+                if let Some(Tab { kind: TabKind::Table(t), .. }) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.import = Some((0, 0, size));
+                    t.import_form = Some(form);
+                }
+            }
+            return;
+        }
+        if close {
+            self.dialog = None;
+        }
+    }
+
     fn draw_clear_history(&mut self, ctx: &egui::Context, theme: &Theme) {
         let mut close = false;
         let n = self.history.entries.len();
@@ -3559,6 +3808,31 @@ fn test_slow_export(select: String) -> String {
     }
 }
 
+/// Testing aid: TABLEMUX_TEST_IMPORT=<file> opens the import form for the first table
+/// once it loads; TABLEMUX_TEST_IMPORT_RUN=1 also starts it.
+fn test_import_once() -> Option<PathBuf> {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let path = std::env::var_os("TABLEMUX_TEST_IMPORT")?;
+    (!DONE.swap(true, std::sync::atomic::Ordering::Relaxed)).then(|| PathBuf::from(path))
+}
+
+/// `s` cut to `n` characters, with an ellipsis when cut.
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
+}
+
+/// Asks for a CSV file to import.
+fn pick_csv() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TABLEMUX_TEST_IMPORT") {
+        return Some(PathBuf::from(p));
+    }
+    let mut d = rfd::FileDialog::new().set_title("Import a CSV file").add_filter("CSV or text", &["csv", "tsv", "txt"]);
+    if let Some(dir) = dirs::download_dir() {
+        d = d.set_directory(dir);
+    }
+    d.pick_file()
+}
+
 fn test_follow(t: &TableTab) -> Option<(String, String, Vec<Filter>)> {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let spec = std::env::var("TABLEMUX_TEST_FOLLOW").ok()?;
@@ -3662,6 +3936,8 @@ impl TableTab {
             details_buf: Vec::new(),
             select_first: false,
             export: None,
+            import: None,
+            import_form: None,
         }
     }
 
@@ -4076,7 +4352,22 @@ fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, 
                 t.filters.push(Filter::default());
             }
         }
-        if let Some((rows, bytes)) = t.export {
+        if let Some((rows, bytes, size)) = t.import {
+            if icon_button_sized(ui, theme, Icon::Stop, "Stop the import", 28.0, false).clicked() {
+                acts.push(Act::Cancel);
+            }
+            ui.add_space(4.0);
+            let pct = if size > 0 { (bytes as f64 / size as f64 * 100.0).min(100.0) } else { 0.0 };
+            let full = format!("Importing {} rows · {pct:.0}%", group(rows as i64));
+            let room = ui.available_width() - 60.0;
+            let width = |s: &str| s.chars().count() as f32 * 6.7;
+            let text = [full.clone(), format!("{pct:.0}%")].into_iter().find(|t| width(t) <= room);
+            if let Some(t) = text {
+                ui.label(RichText::new(t).monospace().size(11.0).color(theme.muted)).on_hover_text(&full);
+                ui.add_space(4.0);
+            }
+            ui.add(egui::Spinner::new().size(14.0).color(theme.accent)).on_hover_text(&full);
+        } else if let Some((rows, bytes)) = t.export {
             // laid out right to left: stop, progress, spinner
             if icon_button_sized(ui, theme, Icon::Stop, "Stop the export", 28.0, false).clicked() {
                 acts.push(Act::Cancel);
@@ -4101,6 +4392,9 @@ fn table_bar_right(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, 
             };
             if icon_button_sized(ui, theme, Icon::Export, tip, 28.0, false).clicked() {
                 acts.push(Act::ExportCsv(id));
+            }
+            if t.kind == ItemKind::Table && icon_button_sized(ui, theme, Icon::Import, "Import rows from a CSV file (or drop one here)", 28.0, false).clicked() {
+                acts.push(Act::ImportCsv { tab: id, path: None });
             }
         }
         if icon_button_sized(ui, theme, Icon::Refresh, "Reload  ⌘R", 28.0, false).clicked() {
