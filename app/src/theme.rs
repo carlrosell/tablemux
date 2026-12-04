@@ -196,17 +196,43 @@ pub fn alpha(c: Color32, a: u8) -> Color32 {
 pub fn install(ctx: &egui::Context, theme: &Theme) {
     let mut fonts = FontDefinitions::default();
     // The system's own fonts when they're there; egui's built-in ones fill any gaps.
-    for (family, list, key) in [
-        (FontFamily::Proportional, &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"], "system-ui"),
-        (FontFamily::Monospace, &["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"], "system-mono"),
-    ] {
-        if let Some(bytes) = list.iter().find_map(|p| std::fs::read(p).ok()) {
+    for (family, key) in [(FontFamily::Proportional, "system-ui"), (FontFamily::Monospace, "system-mono")] {
+        if let Some(bytes) = system_font(family == FontFamily::Monospace) {
             fonts.font_data.insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));
             fonts.families.entry(family).or_default().insert(0, key.to_string());
         }
     }
     ctx.set_fonts(fonts);
     apply_style(ctx, theme);
+}
+
+/// The system's interface (or monospace) font file.
+#[cfg(target_os = "macos")]
+fn system_font(mono: bool) -> Option<Vec<u8>> {
+    let list: &[&str] = if mono {
+        &["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"]
+    } else {
+        &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"]
+    };
+    list.iter().find_map(|p| std::fs::read(p).ok())
+}
+
+/// The desktop's default sans-serif (or monospace) font, as fontconfig picks it.
+#[cfg(not(target_os = "macos"))]
+fn system_font(mono: bool) -> Option<Vec<u8>> {
+    let out = std::process::Command::new("fc-match").args(["--format=%{file}", if mono { "monospace" } else { "sans-serif" }]).output().ok()?;
+    let path = String::from_utf8(out.stdout).ok()?;
+    // egui reads TrueType and OpenType files only
+    let ok = [".ttf", ".otf", ".ttc"].iter().any(|e| path.to_ascii_lowercase().ends_with(e));
+    if ok { std::fs::read(path.trim()).ok() } else { None }
+}
+
+/// A shortcut label written the Mac way ("⌘⇧↩"), in this system's words ("Ctrl+Shift+Enter").
+pub fn keys(s: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return s.to_string();
+    }
+    s.replace("⌘ ", "⌘").replace('⌘', "Ctrl+").replace('⇧', "Shift+").replace('↩', "Enter")
 }
 
 pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
@@ -539,7 +565,7 @@ pub fn icon_button_sized(ui: &mut Ui, theme: &Theme, icon: Icon, tip: &str, size
         theme.muted
     };
     paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(size * 0.5)), icon, color);
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    if tip.is_empty() { resp } else { resp.on_hover_text(keys(tip)) }
 }
 
 pub fn icon_toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, icon: Icon, tip: &str) {
@@ -569,7 +595,7 @@ pub fn button(ui: &mut Ui, theme: &Theme, kind: Kind, icon: Option<Icon>, text: 
     let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), fg);
     let hint_g = hint.map(|h| {
         ui.painter().layout_no_wrap(
-            h.to_string(),
+            keys(h),
             FontId::proportional(11.5),
             if kind == Kind::Primary { alpha(Color32::WHITE, 170) } else { theme.faint },
         )

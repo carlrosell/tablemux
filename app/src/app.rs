@@ -811,7 +811,8 @@ fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
         State::Checking { manual: false } => return,
         State::Checking { manual: true } => ("Checking for updates…".to_string(), String::new(), false),
         State::UpToDate => (format!("TableMux {current} is up to date"), String::new(), false),
-        State::Available(r) => (format!("TableMux {} is available", r.version), format!("You have {current}. Installing takes a few seconds and restarts TableMux."), false),
+        State::Available(r) if update::CAN_INSTALL => (format!("TableMux {} is available", r.version), format!("You have {current}. Installing takes a few seconds and restarts TableMux."), false),
+        State::Available(r) => (format!("TableMux {} is available", r.version), format!("You have {current}. Download it and replace your copy of TableMux."), false),
         State::Downloading { release, .. } => (format!("Downloading TableMux {}…", release.version), String::new(), false),
         State::Verifying(r) => (format!("Installing TableMux {}…", r.version), "Checking the developer signature".into(), false),
         State::Installed(_) => ("Restarting…".to_string(), String::new(), false),
@@ -866,9 +867,14 @@ fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
                         _ => None,
                     };
                     match &up.state {
-                        State::Available(_) => {
+                        State::Available(_) if update::CAN_INSTALL => {
                             if button(ui, theme, Kind::Primary, None, "Install and restart", None).clicked() {
                                 up.install(ui.ctx());
+                            }
+                        }
+                        State::Available(r) => {
+                            if button(ui, theme, Kind::Primary, None, "Download", None).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(&r.page));
                             }
                         }
                         State::UpToDate | State::Failed { .. } => {
@@ -881,6 +887,8 @@ fn draw_update_banner(ui: &mut egui::Ui, theme: &Theme, up: &mut Updater) {
                         }
                         _ => {}
                     }
+                    // without the installer, Download already opens the release page
+                    let page = page.filter(|_| update::CAN_INSTALL || !matches!(up.state, State::Available(_)));
                     if let Some(p) = page.filter(|p| !p.is_empty()) {
                         let label = if failed { "Download from GitHub" } else { "What's new" };
                         if button(ui, theme, Kind::Ghost, None, label, None).clicked() {
@@ -982,7 +990,7 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.label(RichText::new(if form.is_new { "New PostgreSQL connection" } else { "Edit connection" }).size(17.0).strong().color(theme.text));
-                ui.label(RichText::new(if crate::secrets::AVAILABLE { "Saved on this Mac. Passwords go in your Keychain." } else { "Saved on this Mac. Passwords stay in a private file." }).size(12.0).color(theme.muted));
+                ui.label(RichText::new(saved_where()).size(12.0).color(theme.muted));
             });
         });
         ui.add_space(18.0);
@@ -1069,7 +1077,7 @@ fn draw_form(ctx: &egui::Context, theme: &Theme, store: &mut Store, w: &mut Welc
             });
             if c.ssl_mode.verifies() {
                 form_row(ui, theme, "Root certificate", |ui| {
-                    ui.add(field(&mut c.ssl_root_cert, "The Mac's trusted certificates", fw));
+                    ui.add(field(&mut c.ssl_root_cert, if cfg!(target_os = "macos") { "The Mac's trusted certificates" } else { "The system's trusted certificates" }, fw));
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(118.0 + ui.spacing().item_spacing.x);
@@ -3399,8 +3407,8 @@ impl Workspace {
                             ui.label(RichText::new(msg.as_str()).size(12.5).color(theme.text));
                             if let Some(path) = &self.toast_file {
                                 ui.add_space(6.0);
-                                if button(ui, theme, Kind::Secondary, None, "Show in Finder", None).clicked() {
-                                    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+                                if button(ui, theme, Kind::Secondary, None, if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" }, None).clicked() {
+                                    reveal_file(path);
                                     reveal = true;
                                 }
                             }
@@ -3920,10 +3928,12 @@ fn draw_empty_workspace(ui: &mut egui::Ui, theme: &Theme, acts: &mut Vec<Act>) {
             ("⌘ F", "Filter rows"),
             ("⌘ K", "Switch database"),
         ];
+        let cap = if cfg!(target_os = "macos") { 52.0 } else { 84.0 };
         for (k, d) in keys {
+            let k = crate::theme::keys(k);
             ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 250.0).max(0.0) / 2.0);
-                let (r, _) = ui.allocate_exact_size(egui::vec2(52.0, 24.0), Sense::hover());
+                ui.add_space((ui.available_width() - 198.0 - cap).max(0.0) / 2.0);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(cap, 24.0), Sense::hover());
                 ui.painter().rect_filled(r.shrink2(egui::vec2(2.0, 1.0)), CornerRadius::same(6), theme.header_bg);
                 ui.painter().rect_stroke(r.shrink2(egui::vec2(2.0, 1.0)), CornerRadius::same(6), Stroke::new(1.0_f32, theme.grid_line), egui::StrokeKind::Inside);
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, k, egui::FontId::proportional(12.0), theme.muted);
@@ -3933,6 +3943,27 @@ fn draw_empty_workspace(ui: &mut egui::Ui, theme: &Theme, acts: &mut Vec<Act>) {
             ui.add_space(2.0);
         }
     });
+}
+
+/// Where saved connections and their passwords are kept, for the connection form.
+fn saved_where() -> &'static str {
+    match (cfg!(target_os = "macos"), crate::secrets::available()) {
+        (true, true) => "Saved on this Mac. Passwords go in your Keychain.",
+        (true, false) => "Saved on this Mac. Passwords stay in a private file.",
+        (false, true) => "Saved on this computer. Passwords go in your keyring.",
+        (false, false) => "Saved on this computer. Passwords stay in a private file.",
+    }
+}
+
+/// Shows `path` in the system's file manager.
+fn reveal_file(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    // xdg-open can't select a file, so it opens the folder holding it
+    #[cfg(not(target_os = "macos"))]
+    if let Some(dir) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 fn bar_frame(theme: &Theme) -> Frame {
@@ -4204,7 +4235,7 @@ fn draw_table_tab(ui: &mut egui::Ui, theme: &Theme, t: &mut TableTab, id: u64, _
                         ui.add_enabled_ui(!t.committing, |ui| {
                             let label = if t.committing { "Saving…" } else { "Commit" };
                             let hint = if room > 280.0 { Some("⌘S") } else { None };
-                            if button(ui, theme, Kind::Primary, Some(Icon::Check), label, hint).on_hover_text("Save all changes  ⌘S").clicked() {
+                            if button(ui, theme, Kind::Primary, Some(Icon::Check), label, hint).on_hover_text(crate::theme::keys("Save all changes  ⌘S")).clicked() {
                                 acts.push(Act::Commit(id));
                             }
                         });
@@ -5138,7 +5169,7 @@ fn draw_query_tab(ui: &mut egui::Ui, theme: &Theme, q: &mut QueryTab, id: u64, c
                     .desired_width(f32::INFINITY)
                     .desired_rows(18)
                     .margin(egui::Margin { left: 4, right: 8, top: 10, bottom: 4 })
-                    .hint_text(RichText::new("-- Write SQL here. ⌘↩ runs the statement under the cursor.").color(theme.null_text))
+                    .hint_text(RichText::new(crate::theme::keys("-- Write SQL here. ⌘↩ runs the statement under the cursor.")).color(theme.null_text))
                     .layouter(&mut layouter)
                     .show(ui);
                 if let Some(cr) = out.cursor_range {

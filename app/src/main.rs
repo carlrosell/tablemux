@@ -34,6 +34,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TableMux")
+        // matches tablemux.desktop, so Linux docks show the app's icon and name
+        .with_app_id("tablemux")
         .with_inner_size(test_size().unwrap_or([1280.0, 800.0]))
         .with_min_inner_size([760.0, 480.0]);
     if let Some(icon) = icon::data() {

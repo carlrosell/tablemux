@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  A fast, native PostgreSQL client for Apple Silicon Macs.
+  A fast, native PostgreSQL client for Apple Silicon Macs and Linux.
 </p>
 
 <p align="center">
@@ -20,11 +20,11 @@ ships as a single ~3.5 MB download.
 
 - **Connections:** save connections with a name, color and tag (local, development,
   testing, staging, production), or paste a `postgres://` URL to fill the form.
-  Supports SSL from off to verify-full (checked against the Mac's trusted certificates
+  Supports SSL from off to verify-full (checked against the system's trusted certificates
   or your provider's CA file) and startup commands that run right after connecting.
-- **SSH tunnels:** reach databases behind a bastion host. TableMux uses your Mac's
+- **SSH tunnels:** reach databases behind a bastion host. TableMux uses the system's
   `ssh`, so `~/.ssh/config` names, the SSH agent, keys and `known_hosts` all work as
-  they do in Terminal.
+  they do in a terminal.
 - **Browse and edit data:** page through tables and views, sort, and filter with
   operators from `=` and `IN` to `ILIKE`, `BETWEEN` and raw SQL. Edits, new rows and
   deletes are held until you save them together with ⌘S in one transaction.
@@ -61,6 +61,8 @@ ships as a single ~3.5 MB download.
 
 ## Install
 
+### Mac
+
 Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
 
 1. Download `TableMux-<version>-macos-arm64.zip` from the
@@ -70,6 +72,24 @@ Requires a Mac with Apple Silicon (M1 or newer) and macOS 11 or later.
 3. The app is signed and notarized by Apple. The first time, macOS asks you to
    confirm opening an app downloaded from the internet. Click **Open**.
 
+### Linux
+
+Runs on x86_64 and arm64 desktops with glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+Fedora 36 and later), on X11 or Wayland.
+
+1. Download `TableMux-<version>-linux-x86_64.tar.gz` (or `-linux-arm64.tar.gz`) from
+   the [latest release](https://github.com/carlrosell/tablemux/releases/latest).
+2. Unpack it and run the installer, which needs no sudo:
+
+   ```sh
+   tar -xzf TableMux-*-linux-*.tar.gz
+   ./TableMux-*-linux-*/install.sh
+   ```
+
+3. Open **TableMux** from your app menu, or run `~/.local/bin/tablemux`.
+
+To update, do the same with the new download. `install.sh --remove` uninstalls it.
+
 ### Updates
 
 From 0.4, TableMux checks GitHub for a new release once a day when it starts, and
@@ -78,9 +98,12 @@ downloads it, checks that it's signed by the same developer, replaces the app an
 reopens it. Use **Check for updates** under the TableMux logo to check now, and
 untick **Check every day** to stop the automatic check. The check only asks GitHub
 for the latest release; nothing about you or your databases is sent. Version 0.3
-and earlier need updating by hand once.
+and earlier need updating by hand once. On Linux the banner's **Download** button
+opens the release page instead; install the new version as above.
 
 ## Keyboard shortcuts
+
+On Linux, Ctrl takes the place of ⌘.
 
 | Shortcut | Action |
 |---|---|
@@ -108,12 +131,17 @@ and earlier need updating by hand once.
 
 ## Where your data lives
 
-Connections and preferences are stored only on your Mac, in
-`~/Library/Application Support/TableMux/`. Saved passwords, including SSH passwords
+Connections and preferences are stored only on your computer, in
+`~/Library/Application Support/TableMux/` on a Mac and `~/.config/TableMux/` on
+Linux. Saved passwords, including SSH passwords
 and key passphrases, go in your macOS Keychain as items named **TableMux:** followed
 by the connection name. Choose **Ask every time** in a connection's password setting
 if you'd rather not save one. Versions before 0.4 kept passwords in
 `connections.json`; TableMux moves them to the Keychain the first time it starts.
+
+On Linux, saved passwords go in your desktop keyring (GNOME Keyring, KWallet or
+another Secret Service). Without one, they stay in `connections.json`, readable only
+by you.
 
 ## Build from source
 
@@ -152,6 +180,18 @@ xcrun notarytool store-credentials tablemux --apple-id <email> --team-id <TEAMID
 Without a Developer ID certificate the app is signed ad hoc, and other Macs show
 the **Open Anyway** prompt on first launch.
 
+On Linux, install a C compiler, `pkg-config` and the OpenSSL headers
+(`sudo apt install build-essential pkg-config libssl-dev` on Debian and Ubuntu), then:
+
+```sh
+cd app
+./package-linux.sh
+# → dist/TableMux-<version>-linux-<arch>.tar.gz
+```
+
+The [Linux workflow](.github/workflows/linux.yml) runs the tests, packs both
+architectures on every push and attaches them to each published release.
+
 ## Project layout
 
 | Path | What's there |
@@ -168,6 +208,7 @@ the **Open Anyway** prompt on first launch.
 
 ## Limitations
 
-- Only Apple Silicon Macs get a prebuilt app.
+- Prebuilt apps are for Apple Silicon Macs and Linux; there's no Windows build yet.
+- On Linux, updates are installed by hand from the download.
 - Constraints can only be changed with a SQL query.
 - Rows can only be edited or deleted in tables with a primary key.

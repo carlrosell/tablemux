@@ -1,0 +1,82 @@
+# Builds and tests TableMux on Linux (x86_64 and arm64). Each run keeps the packed app
+# and a screenshot of it as artifacts; a published release also gets the packed apps.
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the oldest supported runner, so the app runs on glibc 2.35 and newer
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write # upload to the release
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and screenshot tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev xvfb libgl1-mesa-dri libxkbcommon-x11-0 fonts-noto-core
+
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+          key: ${{ matrix.arch }}
+
+      - name: Test
+        env:
+          TABLEMUX_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+        run: cargo test --locked
+
+      - name: Package
+        run: ./package-linux.sh
+
+      - name: Screenshot
+        run: |
+          mkdir -p /tmp/tm-shot && tar -C /tmp/tm-shot -xzf dist/*.tar.gz
+          TABLEMUX_CONFIG_DIR=/tmp/tm-shot/config TABLEMUX_THEME=dark \
+            timeout 60 xvfb-run -a -s "-screen 0 1440x900x24" /tmp/tm-shot/*/tablemux --screenshot "$PWD/dist/screenshot-${{ matrix.arch }}.png"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tablemux-linux-${{ matrix.arch }}
+          path: |
+            app/dist/*.tar.gz
+            app/dist/screenshot-*.png
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.tar.gz --clobber

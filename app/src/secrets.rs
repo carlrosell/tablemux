@@ -1,4 +1,5 @@
-//! Saved passwords in the macOS Keychain, one generic password item per secret.
+//! Saved passwords in the macOS Keychain (or the Linux desktop keyring), one item per
+//! secret.
 //!
 //! Items use the service "TableMux" and the connection id as the account, with
 //! "<id>:ssh" for the SSH password. Their label shows the connection name in
@@ -50,7 +51,42 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The desktop keyring (GNOME Keyring, KWallet, KeePassXC) through the Secret Service.
+#[cfg(target_os = "linux")]
+mod imp {
+    use keyring::{Entry, Error};
+
+    fn entry(account: &str) -> Result<Entry, Error> {
+        Entry::new(super::service(), account)
+    }
+
+    pub fn get(account: &str) -> Result<Option<String>, String> {
+        match entry(account).and_then(|e| e.get_password()) {
+            Ok(p) => Ok(Some(p)),
+            Err(Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("Couldn't read a saved password from the keyring: {e}")),
+        }
+    }
+
+    pub fn set(account: &str, _label: &str, secret: &str) -> Result<(), String> {
+        entry(account).and_then(|e| e.set_password(secret)).map_err(|e| format!("Couldn't save the password in the keyring: {e}"))
+    }
+
+    pub fn delete(account: &str) -> Result<(), String> {
+        match entry(account).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("Couldn't remove a password from the keyring: {e}")),
+        }
+    }
+
+    /// Whether a keyring answers. Desktops without one keep passwords in the file.
+    pub fn available() -> bool {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| matches!(entry("availability-check").and_then(|e| e.get_password()), Ok(_) | Err(Error::NoEntry)))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
     pub fn get(_account: &str) -> Result<Option<String>, String> {
         Ok(None)
@@ -61,9 +97,18 @@ mod imp {
     pub fn delete(_account: &str) -> Result<(), String> {
         Ok(())
     }
+    pub fn available() -> bool {
+        false
+    }
 }
 
-/// Whether passwords go to the Keychain. Elsewhere they stay in connections.json.
-pub const AVAILABLE: bool = cfg!(target_os = "macos");
+/// Whether passwords go to the system's password store. Otherwise they stay in
+/// connections.json, readable only by this user.
+pub fn available() -> bool {
+    #[cfg(target_os = "macos")]
+    return true;
+    #[cfg(not(target_os = "macos"))]
+    return imp::available();
+}
 
 pub use imp::{delete, get, set};

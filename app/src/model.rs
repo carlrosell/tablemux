@@ -43,7 +43,7 @@ pub enum PasswordMode {
 impl PasswordMode {
     pub fn label(self) -> &'static str {
         match self {
-            PasswordMode::Store => if secrets::AVAILABLE { "Save in Keychain" } else { "Store password" },
+            PasswordMode::Store => if !secrets::available() { "Store password" } else if cfg!(target_os = "macos") { "Save in Keychain" } else { "Save in keyring" },
             PasswordMode::AskEveryTime => "Ask every time",
             PasswordMode::NoPassword => "No password",
         }
@@ -154,7 +154,7 @@ impl Connection {
     /// Loads saved passwords that aren't filled in yet. Saved connections keep their
     /// passwords in the Keychain, so call this before connecting or editing.
     pub fn fill_secrets(&mut self) -> Result<(), String> {
-        if !secrets::AVAILABLE {
+        if !secrets::available() {
             return Ok(());
         }
         let mut result = Ok(());
@@ -379,7 +379,7 @@ impl Store {
     /// Versions before 0.4 kept passwords in connections.json. Move them to the
     /// Keychain; one that can't be moved stays in the file so it isn't lost.
     fn move_passwords_to_keychain(&mut self) {
-        if !secrets::AVAILABLE {
+        if !secrets::available() {
             return;
         }
         let mut moved = false;
@@ -400,7 +400,7 @@ impl Store {
     /// Adds or replaces a connection and saves its passwords. `delete_empty`: see
     /// `Connection::save_secrets`.
     pub fn upsert(&mut self, c: Connection, delete_empty: bool) -> Result<(), String> {
-        let c = if secrets::AVAILABLE {
+        let c = if secrets::available() {
             c.save_secrets(delete_empty)?;
             c.without_secrets()
         } else {
@@ -420,7 +420,7 @@ impl Store {
         let read = c.fill_secrets();
         c.id = new_id();
         c.name = format!("{} copy", c.display_name());
-        if secrets::AVAILABLE {
+        if secrets::available() {
             c.save_secrets(false)?;
             c = c.without_secrets();
         }
@@ -437,7 +437,7 @@ impl Store {
         let c = self.connections.remove(i);
         self.save()?;
         crate::history::History::delete_saved(&c.id);
-        if secrets::AVAILABLE {
+        if secrets::available() {
             secrets::delete(&secrets::db_account(&c.id))?;
             secrets::delete(&secrets::ssh_account(&c.id))?;
         }
@@ -475,7 +475,7 @@ mod tests {
     /// TABLEMUX_TEST_KEYCHAIN=1.
     #[test]
     fn passwords_move_to_the_keychain_and_follow_the_connection() {
-        if std::env::var_os("TABLEMUX_TEST_KEYCHAIN").is_none() || !secrets::AVAILABLE {
+        if std::env::var_os("TABLEMUX_TEST_KEYCHAIN").is_none() || !secrets::available() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("tablemux-keychain-{}", new_id()));

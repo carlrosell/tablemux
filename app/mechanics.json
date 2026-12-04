@@ -53,6 +53,7 @@
     {"name": "update check interval", "group": "updates", "value": 24, "unit": "h"},
     {"name": "update signing team", "group": "updates", "value": "8JSX675783"},
     {"name": "saved passwords", "group": "connections", "value": "macOS Keychain, service TableMux"},
+    {"name": "saved passwords on Linux", "group": "connections", "value": "desktop keyring (Secret Service), service TableMux; private file without one"},
     {"name": "SSH tunnel program", "group": "connections", "value": "/usr/bin/ssh"},
     {"name": "SSH tunnel ready timeout", "group": "connections", "value": 25, "unit": "s"},
     {"name": "unknown SSH host keys", "group": "connections", "value": "accept-new"}

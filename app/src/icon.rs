@@ -2,6 +2,7 @@
 //!
 //! `assets/icon-1024.png` is rendered from `assets/icon-macos.svg`
 //! (`rsvg-convert -w 1024 -h 1024 assets/icon-macos.svg -o assets/icon-1024.png`).
+//! `assets/icon-512.png`, the Linux menu icon, is the same at half size.
 //! `assets/mark-mask.png` (from `tablemux-icon-transparent.svg`) and
 //! `assets/wordmark-mask.png` (from `tablemux-wordmark-dark.png`) are white shapes on
 //! transparency, so they can be tinted to suit the light or dark theme.

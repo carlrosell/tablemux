@@ -4,6 +4,8 @@
 //! system curl, unpacks it with ditto next to the running app, and replaces the app only
 //! if the new copy carries a valid signature from our Developer ID team with our bundle
 //! identifier. Nothing else is sent anywhere.
+//!
+//! On Linux the check works the same, and the banner links to the download instead.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +17,8 @@ use std::time::Duration;
 const LATEST_URL: &str = "https://api.github.com/repos/carlrosell/tablemux/releases/latest";
 const BUNDLE_ID: &str = "app.tablemux";
 const TEAM_ID: &str = "8JSX675783";
+/// Whether the app can install an update itself (only the signed Mac app can).
+pub const CAN_INSTALL: bool = cfg!(target_os = "macos");
 /// Automatic checks run at most this often.
 const CHECK_EVERY_SECS: u64 = 24 * 60 * 60;
 
@@ -72,7 +76,7 @@ impl Updater {
         // if "Check for updates" was clicked, so "up to date" shows too.
         let test = std::env::var("TABLEMUX_TEST_UPDATE").ok();
         let last = crate::model::pref_u64("last_update_check").unwrap_or(0);
-        if test.is_some() || (auto && cfg!(target_os = "macos") && now().saturating_sub(last) >= CHECK_EVERY_SECS) {
+        if test.is_some() || (auto && now().saturating_sub(last) >= CHECK_EVERY_SECS) {
             u.check(ctx, test.as_deref() == Some("manual"));
         }
         u
@@ -192,13 +196,13 @@ fn protocols() -> &'static str {
 }
 
 fn curl() -> Command {
-    let mut c = Command::new("/usr/bin/curl");
+    let mut c = Command::new(if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" });
     c.args(["--fail", "--silent", "--show-error", "--location", "--proto", protocols(), "--proto-redir", "=https"]);
     c.args(["--user-agent", &format!("TableMux/{}", env!("CARGO_PKG_VERSION"))]);
     c
 }
 
-/// The latest release with a download for this Mac, if there is one.
+/// The latest release with a download for this system, if there is one.
 fn latest() -> Result<Option<Release>, String> {
     let out = curl()
         .args(["--max-time", "20", "--header", "Accept: application/vnd.github+json"])
@@ -214,15 +218,27 @@ fn latest() -> Result<Option<Release>, String> {
 
 fn parse_release(v: &serde_json::Value) -> Option<Release> {
     let version = v.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
-    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { return None };
-    let suffix = format!("-macos-{arch}.zip");
-    let asset = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.ends_with(&suffix)))?;
+    let suffix = asset_suffix()?;
+    let asset = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.ends_with(suffix)))?;
     Some(Release {
         version,
         page: v.get("html_url").and_then(|u| u.as_str()).unwrap_or_default().to_string(),
         zip_url: asset.get("browser_download_url")?.as_str()?.to_string(),
         zip_size: asset.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
     })
+}
+
+/// How this system's download ends: "-macos-arm64.zip", "-linux-x86_64.tar.gz".
+fn asset_suffix() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("-macos-arm64.zip")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("-linux-x86_64.tar.gz")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("-linux-arm64.tar.gz")
+    } else {
+        None
+    }
 }
 
 /// The .app bundle this binary runs from, if it can be replaced.
@@ -360,11 +376,14 @@ mod tests {
             "html_url": "https://github.com/carlrosell/tablemux/releases/tag/v0.4.0",
             "assets": [
                 {"name": "notes.txt", "browser_download_url": "https://x/notes.txt", "size": 3},
-                {"name": "TableMux-0.4.0-macos-arm64.zip", "browser_download_url": "https://x/t.zip", "size": 4200000}
+                {"name": "TableMux-0.4.0-linux-x86_64.tar.gz", "browser_download_url": "https://x/linux-x86_64", "size": 4200000},
+                {"name": "TableMux-0.4.0-macos-arm64.zip", "browser_download_url": "https://x/macos-arm64", "size": 4200000},
+                {"name": "TableMux-0.4.0-linux-arm64.tar.gz", "browser_download_url": "https://x/linux-arm64", "size": 4200000}
             ]
         });
         let r = parse_release(&v).unwrap();
-        assert_eq!((r.version.as_str(), r.zip_url.as_str(), r.zip_size), ("0.4.0", "https://x/t.zip", 4200000));
+        let mine = asset_suffix().unwrap().trim_start_matches('-').split('.').next().unwrap().to_string();
+        assert_eq!((r.version.as_str(), r.zip_url.as_str(), r.zip_size), ("0.4.0", format!("https://x/{mine}").as_str(), 4200000));
         assert!(parse_release(&serde_json::json!({"tag_name": "v0.4.0", "assets": []})).is_none());
     }
 }

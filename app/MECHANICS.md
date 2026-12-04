@@ -10,6 +10,7 @@ The rules the app follows. Machine-readable values are in `mechanics.json`.
 | Tags | local, development, testing, staging, production |
 | Password modes | save in Keychain, ask every time, no password |
 | Saved passwords | macOS Keychain, service "TableMux", account = connection id (SSH: id + ":ssh"); connections.json holds none |
+| Saved passwords on Linux | desktop keyring through the Secret Service, same service and accounts; without a keyring they stay in connections.json (mode 0600) and the mode reads "Store password" |
 | Passwords from older versions | moved from connections.json to the Keychain on first start; one that can't be moved stays in the file |
 | SSL modes | disable / preferred / required / verify-ca / verify-full |
 | Preferred, required | encrypt without checking the certificate (as libpq does) |
@@ -140,7 +141,7 @@ constraints and triggers, read from pg_catalog / information_schema.
 ## Updates
 | Rule | Value |
 |---|---|
-| Source | `api.github.com/repos/carlrosell/tablemux/releases/latest`, asset `TableMux-<version>-macos-arm64.zip` |
+| Source | `api.github.com/repos/carlrosell/tablemux/releases/latest`, asset `TableMux-<version>-macos-arm64.zip` (Linux: `-linux-x86_64.tar.gz` or `-linux-arm64.tar.gz`) |
 | Automatic check | at launch, at most once every 24 h; failures stay silent; off with "Check every day" (prefs.json `check_updates`) |
 | Manual check | "Check for updates" on the connection screen; shows "up to date" or the error |
 | Offered when | the release's version (tag without `v`) is higher than the running one |
@@ -149,10 +150,13 @@ constraints and triggers, read from pg_catalog / information_schema.
 | Swap | unpacked with ditto into `.TableMux-update-<pid>` next to the app, then two renames; the old copy is removed |
 | Refused when | not running from a .app bundle, macOS App Translocation (run from Downloads), or the folder isn't writable |
 | Restart | `open -n` on the new app, then the old one quits |
+| Linux | same check; the banner's Download opens the release page instead of installing |
 
 ## Look
 | Value | Number |
 |---|---|
+| Interface fonts | macOS: SF Pro and SF Mono; Linux: fontconfig's `sans-serif` and `monospace`; egui's own fonts when those can't be read |
+| Shortcut labels | ⌘ ⇧ ↩ on macOS; Ctrl+ Shift+ Enter on Linux |
 | Data font size | 11 pt (drawn at 12.5 in egui, which renders smaller) |
 | SQL font size | 11 pt (drawn at 12.5) |
 | Sidebar font size | 13 pt |
