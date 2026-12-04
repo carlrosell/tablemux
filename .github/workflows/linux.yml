@@ -39,7 +39,7 @@ jobs:
       run:
         working-directory: app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build and screenshot tools
         run: |
@@ -68,7 +68,7 @@ jobs:
           TABLEMUX_CONFIG_DIR=/tmp/tm-shot/config TABLEMUX_THEME=dark \
             timeout 60 xvfb-run -a -s "-screen 0 1440x900x24" /tmp/tm-shot/*/tablemux --screenshot "$PWD/dist/screenshot-${{ matrix.arch }}.png"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tablemux-linux-${{ matrix.arch }}
           path: |
