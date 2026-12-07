@@ -1325,6 +1325,7 @@ mod live_tests {
             tab: 1,
             statements: vec![
                 "DROP TABLE IF EXISTS tc_import".into(),
+                "DROP FUNCTION IF EXISTS tc_import_hold()".into(),
                 "CREATE TABLE tc_import (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email text NOT NULL, note text, n int, twice int GENERATED ALWAYS AS (n * 2) STORED)".into(),
             ],
         });
@@ -1385,20 +1386,34 @@ mod live_tests {
         assert!(err.contains("three") && err.contains("Row 3 of the file's data, column n.") && err.contains("Nothing was imported."), "{err}");
         assert_eq!(query(&mut h, "SELECT count(*) FROM tc_import")[0].as_deref(), Some("200000"));
 
-        // stopping halfway keeps nothing either, and the connection carries on
+        // stopping halfway keeps nothing either, and the connection carries on. A trigger
+        // holds the server at row 1000, so Stop lands mid-import however fast the machine is.
+        h.send(Req::Batch {
+            tab: 1,
+            statements: vec![
+                "CREATE FUNCTION tc_import_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n = 1000 THEN PERFORM pg_sleep(20); END IF; RETURN NEW; END $$".into(),
+                "CREATE TRIGGER tc_import_hold BEFORE INSERT ON tc_import FOR EACH ROW EXECUTE FUNCTION tc_import_hold()".into(),
+            ],
+        });
+        assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
         let form = crate::import::Form::open(&good, columns).unwrap();
         h.send(Req::Import { tab: 1, schema: "public".into(), table: "tc_import".into(), spec: form.spec() });
+        let started = Instant::now();
+        let mut stopped = false;
         let err = loop {
-            match h.rx.recv_timeout(Duration::from_secs(60)).expect("no answer") {
-                Resp::ImportProgress { rows, .. } if rows > 0 => h.cancel(),
-                Resp::Import { result, .. } => break result.unwrap_err(),
-                _ => {}
+            if !stopped && started.elapsed() >= Duration::from_millis(500) {
+                h.cancel();
+                stopped = true;
+            }
+            match h.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Resp::Import { result, .. }) => break result.unwrap_err(),
+                _ => assert!(started.elapsed() < Duration::from_secs(60), "no answer"),
             }
         };
         assert_eq!(err, crate::import::STOPPED);
         assert_eq!(query(&mut h, "SELECT count(*) FROM tc_import")[0].as_deref(), Some("200000"));
 
-        h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_import".into()] });
+        h.send(Req::Batch { tab: 1, statements: vec!["DROP TABLE tc_import".into(), "DROP FUNCTION tc_import_hold()".into()] });
         assert!(matches!(wait(&h), Resp::Batch { result: Ok(()), .. }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
