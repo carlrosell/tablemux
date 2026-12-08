@@ -4,17 +4,22 @@ version = "0.10.0"
 edition = "2021"
 
 [dependencies]
-eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
-egui_extras = { version = "=0.31.1", default-features = false }
+# GPUI (Zed's UI framework, the gpui-pre 0.3.16 snapshot) with the GPUI Kit components
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 postgres = "0.19"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
-png = "0.17"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 libc = "0.2"
+async-channel = "2"
+
+[features]
+# Testing aid: `--screenshot <file>` renders the window into a PNG, even with the screen locked.
+shots = ["gpui-kit/test-support"]
 
 [profile.dev]
 opt-level = 1
@@ -24,10 +29,9 @@ opt-level = 2
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
-winit = "=0.30.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# winit needs a display protocol on Linux; eframe's defaults are off above
-eframe = { version = "=0.31.1", default-features = false, features = ["x11", "wayland"] }
+# X11 windows (Wayland is always on)
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql", "x11"] }
 # saved passwords in the desktop keyring (GNOME Keyring, KWallet) through the Secret Service
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }

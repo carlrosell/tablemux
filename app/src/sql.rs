@@ -1,6 +1,5 @@
 //! SQL text helpers: quoting, statement splitting, filter building and syntax coloring.
 
-use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
 
 pub fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
@@ -323,69 +322,74 @@ pub const FUNCTIONS: &[&str] = &[
     "EXTRACT", "ROW_NUMBER", "RANK", "SUBSTRING", "TRIM", "CONCAT", "GREATEST", "LEAST",
 ];
 
-pub struct SqlColors {
-    pub text: Color32,
-    pub keyword: Color32,
-    pub function: Color32,
-    pub string: Color32,
-    pub number: Color32,
-    pub comment: Color32,
-    pub ident: Color32,
+/// What a piece of SQL is, for coloring.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Token {
+    Text,
+    Keyword,
+    Function,
+    String,
+    Number,
+    Comment,
+    Ident,
 }
 
-pub fn highlight(src: &str, font: FontId, c: &SqlColors) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let fmt = |color: Color32| TextFormat { font_id: font.clone(), color, ..Default::default() };
+/// Splits `src` into colored pieces: byte ranges that together cover all of it.
+pub fn tokens(src: &str) -> Vec<(std::ops::Range<usize>, Token)> {
+    let mut out: Vec<(std::ops::Range<usize>, Token)> = Vec::new();
     let b = src.as_bytes();
     let mut i = 0;
     while i < b.len() {
         let start = i;
         let ch = b[i];
-        let color;
+        let tok;
         if ch == b'-' && b.get(i + 1) == Some(&b'-') {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-            color = c.comment;
+            tok = Token::Comment;
         } else if ch == b'/' && b.get(i + 1) == Some(&b'*') {
             i += 2;
             while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
                 i += 1;
             }
             i = (i + 2).min(b.len());
-            color = c.comment;
+            tok = Token::Comment;
         } else if ch == b'\'' || ch == b'"' {
             i += 1;
             while i < b.len() && b[i] != ch {
                 i += 1;
             }
             i = (i + 1).min(b.len());
-            color = if ch == b'\'' { c.string } else { c.ident };
+            tok = if ch == b'\'' { Token::String } else { Token::Ident };
         } else if ch.is_ascii_digit() {
             while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
                 i += 1;
             }
-            color = c.number;
+            tok = Token::Number;
         } else if ch.is_ascii_alphabetic() || ch == b'_' {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
             let w = src[start..i].to_ascii_uppercase();
-            color = if KEYWORDS.binary_search(&w.as_str()).is_ok() {
-                c.keyword
+            tok = if KEYWORDS.binary_search(&w.as_str()).is_ok() {
+                Token::Keyword
             } else if FUNCTIONS.contains(&w.as_str()) {
-                c.function
+                Token::Function
             } else {
-                c.text
+                Token::Text
             };
         } else {
             // advance one UTF-8 character
             i += src[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            color = c.text;
+            tok = Token::Text;
         }
-        job.append(&src[start..i], 0.0, fmt(color));
+        match out.last_mut() {
+            Some((r, t)) if *t == tok && r.end == start => r.end = i,
+            _ => out.push((start..i, tok)),
+        }
     }
-    job
+    out
 }
 
 /// A word the SQL coloring treats as a keyword (case-insensitive).
@@ -553,7 +557,6 @@ pub fn drop_index_statement(schema: &str, index: &str) -> String {
 }
 
 #[allow(dead_code)]
-pub fn egui_unused(_: &egui::Context) {}
 
 #[cfg(test)]
 mod tests {
