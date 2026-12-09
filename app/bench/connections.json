@@ -1,0 +1,6 @@
+[
+ {"id":"demo-1","name":"Shop (local)","color":[218,235,194],"tag":"Local","host":"localhost","port":5432,"user":"postgres","password_mode":"AskEveryTime","database":"shop"},
+ {"id":"demo-2","name":"Analytics","color":[190,215,250],"tag":"Development","host":"analytics.internal","port":5432,"user":"analyst","password_mode":"AskEveryTime","database":"events"},
+ {"id":"demo-3","name":"Billing","color":[250,215,160],"tag":"Staging","host":"billing-staging.example.com","port":6432,"user":"billing","password_mode":"AskEveryTime","database":"billing","ssh":{"enabled":true,"host":"bastion.example.com","user":"deploy"}},
+ {"id":"demo-4","name":"Production","color":[250,190,190],"tag":"Production","host":"db.example.com","port":5432,"user":"readonly","password_mode":"AskEveryTime","database":"app","ssl_mode":"VerifyFull"}
+]

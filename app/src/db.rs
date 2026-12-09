@@ -3,7 +3,7 @@
 use crate::model::{Connection, SslMode};
 use crate::sql::{literal, qualified, regclass};
 use crate::tunnel::Tunnel;
-use eframe::egui;
+
 use postgres::{Client, Config, NoTls, SimpleQueryMessage};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,7 +268,7 @@ impl Drop for DbHandle {
 }
 
 impl DbHandle {
-    pub fn open(conn: Connection, ctx: egui::Context) -> DbHandle {
+    pub fn open(conn: Connection, ctx: crate::wake::Waker) -> DbHandle {
         let (tx, worker_rx) = channel::<Req>();
         let (worker_tx, rx) = channel::<Resp>();
         let cancel: Arc<Mutex<Option<CancelFn>>> = Arc::new(Mutex::new(None));
@@ -574,7 +574,7 @@ struct Worker {
     /// server_version_num, 0 when unknown.
     server_num: i32,
     tx: Sender<Resp>,
-    ctx: egui::Context,
+    ctx: crate::wake::Waker,
 }
 
 impl Worker {
@@ -801,7 +801,7 @@ impl Worker {
             if last.elapsed() >= Duration::from_millis(150) {
                 last = Instant::now();
                 let _ = self.tx.send(Resp::ExportProgress { tab, rows: records.saturating_sub(1), bytes });
-                self.ctx.request_repaint();
+                (self.ctx)();
             }
         }
         drop(reader);
@@ -840,7 +840,7 @@ impl Worker {
                 if last.elapsed() >= Duration::from_millis(150) {
                     last = Instant::now();
                     let _ = tx.send(Resp::ImportProgress { tab, rows, bytes });
-                    ctx.request_repaint();
+                    ctx();
                 }
             });
             r.and_then(|n| std::io::Write::flush(&mut out).map(|()| n).map_err(|e| e.to_string()))
@@ -1099,13 +1099,13 @@ fn worker(
     cancel: Arc<Mutex<Option<CancelFn>>>,
     exporting: Arc<Mutex<Option<std::path::PathBuf>>>,
     stop: Arc<AtomicBool>,
-    ctx: egui::Context,
+    ctx: crate::wake::Waker,
 ) {
     let (client, cancel_fn, tunnel) = match open(&conn) {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(Resp::ConnectFailed(e));
-            ctx.request_repaint();
+            ctx();
             return;
         }
     };
@@ -1122,13 +1122,13 @@ fn worker(
         .unwrap_or(0);
     let version = server_version(&mut w.client).unwrap_or_default();
     let _ = tx.send(Resp::Connected { version });
-    w.ctx.request_repaint();
+    (w.ctx)();
     while let Ok(req) = rx.recv() {
         let resp = w.handle(req);
         if tx.send(resp).is_err() {
             break;
         }
-        w.ctx.request_repaint();
+        (w.ctx)();
     }
 }
 
@@ -1204,7 +1204,7 @@ mod live_tests {
             b.batch_execute("UPDATE tc_activity SET n = 2 WHERE id = 1").map_err(|e| fmt_err(e))
         });
 
-        let mut h = DbHandle::open(c.clone(), egui::Context::default());
+        let mut h = DbHandle::open(c.clone(), crate::wake::noop());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
         let find = |h: &mut DbHandle| -> Vec<Session> {
             h.send(Req::Activity);
@@ -1256,7 +1256,7 @@ mod live_tests {
     #[test]
     fn live_export_streams_every_row() {
         let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
-        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), crate::wake::noop());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
         h.send(Req::Batch {
             tab: 1,
@@ -1311,7 +1311,7 @@ mod live_tests {
     #[test]
     fn live_import_streams_and_keeps_nothing_on_failure() {
         let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
-        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), crate::wake::noop());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
         let query = |h: &mut DbHandle, sql: &str| -> Vec<Option<String>> {
             h.send(Req::Run { tab: 1, statements: vec![sql.into()] });
@@ -1421,7 +1421,7 @@ mod live_tests {
     #[test]
     fn live_explain_rolls_back() {
         let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
-        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), crate::wake::noop());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
         let run = |h: &mut DbHandle, st: &str| {
             h.send(Req::Run { tab: 1, statements: vec![st.into()] });
@@ -1463,7 +1463,7 @@ mod live_tests {
     #[test]
     fn live_foreign_keys() {
         let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
-        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), egui::Context::default());
+        let mut h = DbHandle::open(Connection::from_url(&url).unwrap(), crate::wake::noop());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
         let setup = vec![
             "DROP TABLE IF EXISTS tc_fk_line, tc_fk_order".into(),
@@ -1502,7 +1502,7 @@ mod live_tests {
     fn live_roundtrip() {
         let Ok(url) = std::env::var("TABLEMUX_TEST_URL") else { return };
         let conn = Connection::from_url(&url).unwrap();
-        let mut h = DbHandle::open(conn, egui::Context::default());
+        let mut h = DbHandle::open(conn, crate::wake::noop());
         assert!(matches!(wait(&h), Resp::Connected { .. }));
         h.send(Req::Batch {
             tab: 1,

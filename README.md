@@ -20,8 +20,9 @@
 ---
 
 TableMux is a small desktop app for browsing, editing and querying PostgreSQL
-databases. It's written in Rust with [egui](https://github.com/emilk/egui) and
-ships as a single ~3.5 MB download.
+databases. It's written in Rust with [GPUI](https://www.gpui.rs), the UI framework
+behind the Zed editor, and the [GPUI Kit](https://gpui-kit.com) components, and ships
+as a single ~12 MB download.
 
 ## At a glance
 
@@ -221,8 +222,10 @@ xcrun notarytool store-credentials tablemux --apple-id <email> --team-id <TEAMID
 Without a Developer ID certificate the app is signed ad hoc, and other Macs show
 the **Open Anyway** prompt on first launch.
 
-On Linux, install a C compiler, `pkg-config` and the OpenSSL headers
-(`sudo apt install build-essential pkg-config libssl-dev` on Debian and Ubuntu), then:
+On Linux, install a C compiler, `pkg-config`, the OpenSSL headers and the libraries
+GPUI draws with (on Debian and Ubuntu:
+`sudo apt install build-essential pkg-config libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan1`),
+then:
 
 ```sh
 cd app
@@ -241,15 +244,17 @@ each view with the app's `--screenshot` mode.
 
 | Path | What's there |
 |---|---|
-| `app/src/app.rs` | UI: connections, workspace, tabs, dialogs, shortcuts |
+| `app/src/ui/` | The window, drawn with GPUI: one file per part (start screen, connection form, toolbar and sidebar, table tab, query tab, dialogs…) |
+| `app/src/ui/state.rs` | The workspace's state and actions, apart from drawing |
+| `app/src/ui/grid.rs` | The data grid |
 | `app/src/db.rs` | PostgreSQL connection, catalog queries, paging and saving |
-| `app/src/grid.rs` | The data grid |
-| `app/src/sql.rs` | Statement splitting, highlighting, filter SQL, CSV |
+| `app/src/sql.rs` | Statement splitting, SQL coloring, filter SQL, CSV |
 | `app/src/import.rs` | CSV import: reading, guessing, column matching, streaming |
 | `app/src/model.rs` | Saved connections and preferences |
 | `app/src/tunnel.rs` | SSH tunnels through the system `ssh` |
 | `app/src/update.rs` | In-app updates from GitHub Releases |
-| `app/src/theme.rs` | Colors, fonts and widgets for both themes |
+| `app/src/ui/theme.rs`, `widgets.rs` | Colors, fonts and widgets for both themes |
+| `app/src/bench.rs`, `app/bench/` | The benchmark mode and the scripts that measure and screenshot the app |
 | `app/MECHANICS.md` | The exact rules the app follows (paging, filters, editing, fonts) |
 | `docs/screenshots/` | README screenshots, the demo database and the script that captures them |
 
