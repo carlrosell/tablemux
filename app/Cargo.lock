@@ -7262,6 +7262,7 @@ dependencies = [
  "image",
  "keyring",
  "libc",
+ "lsp-types",
  "native-tls",
  "postgres",
  "postgres-native-tls",
