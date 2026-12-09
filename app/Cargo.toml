@@ -16,6 +16,8 @@ dirs = "5"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 libc = "0.2"
 async-channel = "2"
+# completion items for the SQL editor, in the types GPUI Kit's editor takes
+lsp-types = { version = "0.97", features = ["proposed"] }
 
 [features]
 # Testing aid: `--screenshot <file>` renders the window into a PNG, even with the screen locked.
