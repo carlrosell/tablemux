@@ -316,11 +316,31 @@ pub fn text_on(bg: [u8; 3]) -> Hsla {
 
 /// The interface font: the system's own.
 pub fn system_font() -> &'static str {
-    if cfg!(target_os = "macos") { ".SystemUIFont" } else { "sans-serif" }
+    if cfg!(target_os = "macos") { ".SystemUIFont" } else { linux_font(false) }
 }
 
 pub fn mono_font() -> &'static str {
-    if cfg!(target_os = "macos") { "Menlo" } else { "monospace" }
+    if cfg!(target_os = "macos") { "Menlo" } else { linux_font(true) }
+}
+
+/// The desktop's default sans-serif (or monospace) family, as fontconfig picks it. GPUI
+/// needs a real family name there: "sans-serif" itself matches no font.
+fn linux_font(mono: bool) -> &'static str {
+    static FONTS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let family = |generic: &str, fallback: &str| {
+            std::process::Command::new("fc-match")
+                .args(["--format=%{family[0]}", generic])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        (family("sans-serif", "DejaVu Sans"), family("monospace", "DejaVu Sans Mono"))
+    });
+    if mono { &fonts.1 } else { &fonts.0 }
 }
 
 /// A shortcut label written the Mac way ("⌘⇧↩"), in this system's words ("Ctrl+Shift+Enter").
