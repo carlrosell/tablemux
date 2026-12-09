@@ -62,10 +62,12 @@ impl SqlColors {
     }
 }
 
-/// Type sizes, in points.
+/// Type sizes, in points. GPUI sizes text by its em, egui by its line height, so the
+/// same number draws about 11% larger here: the grid's sizes are egui's divided by 1.11
+/// to keep as much in each column.
 pub const UI_FONT: f32 = 13.0;
-pub const DATA_FONT: f32 = 12.5;
-pub const MONO_DATA_FONT: f32 = 12.0;
+pub const DATA_FONT: f32 = 11.3;
+pub const MONO_DATA_FONT: f32 = 10.8;
 pub const SMALL_FONT: f32 = 11.5;
 pub const SQL_FONT: f32 = 12.5;
 pub const ROW_HEIGHT: f32 = 27.0;
@@ -265,6 +267,8 @@ impl Theme {
         c.progress_bar = self.accent;
         c.drag_border = self.accent;
         c.drop_target = self.accent_soft;
+        // some components (checkboxes, switches) paint from the tokens: keep them in step
+        t.tokens = (&t.colors).into();
     }
 
     /// The hover tint laid over `base`.
