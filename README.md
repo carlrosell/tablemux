@@ -10,58 +10,95 @@
   <a href="https://github.com/carlrosell/tablemux/releases/latest"><strong>Download the latest release</strong></a>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/table-light.png">
+    <img src="docs/screenshots/table-dark.png" alt="TableMux showing the orders table of a shop database, with one row open in Row details and foreign-key arrows on customer_id">
+  </picture>
+</p>
+
 ---
 
 TableMux is a small desktop app for browsing, editing and querying PostgreSQL
 databases. It's written in Rust with [egui](https://github.com/emilk/egui) and
 ships as a single ~3.5 MB download.
 
+## At a glance
+
+| | |
+|---|---|
+| **Runs on** | macOS 11 or later on Apple Silicon; Linux x86_64 and arm64 on X11 or Wayland |
+| **Download** | About 3.5 MB, signed and notarized on Mac |
+| **Built with** | Rust and egui, drawn natively with no browser engine inside |
+| **Databases** | PostgreSQL, directly, with SSL or through an SSH tunnel |
+| **Privacy** | Connections, history and settings stay on your computer; passwords go in the Keychain or desktop keyring |
+| **Updates** | Checks GitHub once a day; installs in place on Mac |
+| **Themes** | Dark and light |
+
 ## Features
 
-- **Connections:** save connections with a name, color and tag (local, development,
-  testing, staging, production), or paste a `postgres://` URL to fill the form.
-  Supports SSL from off to verify-full (checked against the system's trusted certificates
-  or your provider's CA file) and startup commands that run right after connecting.
-- **SSH tunnels:** reach databases behind a bastion host. TableMux uses the system's
-  `ssh`, so `~/.ssh/config` names, the SSH agent, keys and `known_hosts` all work as
-  they do in a terminal.
-- **Browse and edit data:** page through tables and views, sort, and filter with
-  operators from `=` and `IN` to `ILIKE`, `BETWEEN` and raw SQL. Edits, new rows and
-  deletes are held until you save them together with ⌘S in one transaction.
-- **Follow foreign keys:** foreign-key values end in an arrow that opens the row they
-  point to, filtered and selected, in a tab of its own. Row details lists the tables that
-  point at the selected row, one click away.
-- **Multi-select and bulk editing:** select rows with ⌘-click, ⇧-click, ⇧↑↓ or ⌘A,
-  then edit one cell or a field in Row details to change that column in every
-  selected row. Set NULL, Duplicate, Delete and Copy work on the whole selection.
-- **Table structure:** columns, types, defaults, primary and foreign keys, indexes,
-  constraints and triggers. Add a column, double-click one to rename it or change
-  its type, default, NOT NULL or comment, and right-click to drop it. Add indexes
-  (unique, partial, any method, optionally CONCURRENTLY) and drop them. The SQL is
-  shown before it runs.
-- **SQL editor:** syntax highlighting, autocomplete for tables, columns (also through
-  aliases such as `c.`), schemas, functions and keywords, run the current statement or
-  the whole script, and get one result tab per statement.
-- **Query plans:** **Explain** shows how Postgres will run a statement as a tree of
-  steps; **Analyze** runs it and shows each step's real rows and share of the time, with
-  the slowest step highlighted and warnings for filters that discard most rows, row
-  estimates that are far off, and sorts or hashes that spill to disk. Analyze rolls
-  back the statement's changes, also inside a transaction you opened.
-- **Export to CSV:** a table exports every row that matches its filters, in its sort
-  order, streamed straight to a file in Downloads, so millions of rows are fine. Progress
-  and a Stop button show while it runs. A query exports its result.
-- **Import from CSV:** drop a CSV file on a table, or use its import button. TableMux
-  guesses the separator and header, matches the file's columns to the table's by name,
-  and shows the first rows as they will land. The file streams in with `COPY` as one
-  statement, so a bad row changes nothing, and the error names that row.
-- **Server activity:** a live list of every session on the server, refreshed every two
-  seconds on a connection of its own: who is running what, for how long, and which
-  session is blocking which. Cancel a running query or kill a session (after a
-  confirmation) from the row.
-- **Query history:** every query you run is kept per connection, also after you quit,
-  grouped by day. Search it, double-click one to open it in a new query, or remove it.
-- **Extras:** row detail panel, statement console, quick open (⌘P), and dark and light
-  themes.
+| Feature | What you get |
+|---|---|
+| **Connections** | Save connections with a name, color and tag (local, development, testing, staging, production), or paste a `postgres://` URL to fill the form. SSL from off to verify-full, checked against the system's trusted certificates or your provider's CA file. Startup commands run right after connecting. |
+| **SSH tunnels** | Reach databases behind a bastion host. TableMux uses the system's `ssh`, so `~/.ssh/config` names, the SSH agent, keys and `known_hosts` all work as they do in a terminal. |
+| **Browse and edit data** | Page through tables and views, sort, and filter with operators from `=` and `IN` to `ILIKE`, `BETWEEN` and raw SQL. Edits, new rows and deletes are held until you save them together with ⌘S in one transaction. |
+| **Follow foreign keys** | Foreign-key values end in an arrow that opens the row they point to, filtered and selected, in a tab of its own. Row details lists the tables that point at the selected row, one click away. |
+| **Multi-select and bulk editing** | Select rows with ⌘-click, ⇧-click, ⇧↑↓ or ⌘A, then edit one cell or a field in Row details to change that column in every selected row. Set NULL, Duplicate, Delete and Copy work on the whole selection. |
+| **Table structure** | Columns, types, defaults, primary and foreign keys, indexes, constraints and triggers. Add a column, double-click one to rename it or change its type, default, NOT NULL or comment, and right-click to drop it. Add indexes (unique, partial, any method, optionally CONCURRENTLY) and drop them. The SQL is shown before it runs. |
+| **SQL editor** | Syntax highlighting, autocomplete for tables, columns (also through aliases such as `c.`), schemas, functions and keywords. Run the current statement or the whole script, and get one result tab per statement. |
+| **Query plans** | **Explain** shows how Postgres will run a statement as a tree of steps. **Analyze** runs it and shows each step's real rows and share of the time, with the slowest step highlighted and warnings for filters that discard most rows, row estimates that are far off, and sorts or hashes that spill to disk. Analyze rolls back the statement's changes, also inside a transaction you opened. |
+| **Export to CSV** | A table exports every row that matches its filters, in its sort order, streamed straight to a file in Downloads, so millions of rows are fine. Progress and a Stop button show while it runs. A query exports its result. |
+| **Import from CSV** | Drop a CSV file on a table, or use its import button. TableMux guesses the separator and header, matches the file's columns to the table's by name, and shows the first rows as they will land. The file streams in with `COPY` as one statement, so a bad row changes nothing, and the error names that row. |
+| **Server activity** | A live list of every session on the server, refreshed every two seconds on a connection of its own: who is running what, for how long, and which session is blocking which. Cancel a running query or kill a session (after a confirmation) from the row. |
+| **Query history** | Every query you run is kept per connection, also after you quit, grouped by day. Search it, double-click one to open it in a new query, or remove it. |
+| **Extras** | Row detail panel, statement console, quick open (⌘P), and dark and light themes. |
+
+## Tour
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/connections.png" alt="The connection screen with five saved servers, each with a color and an environment tag">
+      <p><strong>Connections.</strong> Every server gets a color and a tag, so production never looks like local.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/bulk-edit.png" alt="Six selected orders with their status changed to shipped, waiting to be committed">
+      <p><strong>Bulk editing.</strong> Change a column in every selected row, review the changes, then commit them in one transaction.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/structure.png" alt="The structure of the orders table: columns, indexes, constraints and triggers">
+      <p><strong>Table structure.</strong> Columns, indexes, constraints and triggers, with Add column and Add index.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/sql-editor.png" alt="A SQL query joining customers and order totals, with 50 result rows below it">
+      <p><strong>SQL editor.</strong> Highlighting, one result tab per statement, and the run time of each.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/autocomplete.png" alt="Autocomplete listing the columns of customers through the alias c">
+      <p><strong>Autocomplete.</strong> Tables, columns, schemas, functions and keywords, also through aliases.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/query-plan.png" alt="An analyzed query plan with estimated and real rows and each step's share of the time">
+      <p><strong>Query plans.</strong> Estimated and real rows for every step, with the slowest step highlighted.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/import-csv.png" alt="Importing a semicolon-separated CSV file into products, with matched columns and a preview">
+      <p><strong>CSV import.</strong> The separator, header and column matches are guessed for you, with a preview of the rows.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/activity.png" alt="Server activity with one session blocking another, and the blocking session's details on the right">
+      <p><strong>Server activity.</strong> See who is blocking whom, then cancel the query or kill the session.</p>
+    </td>
+  </tr>
+</table>
+
+The screenshots come from a demo database; `docs/screenshots/capture.sh` regenerates them.
 
 ## Install
 
@@ -196,6 +233,10 @@ cd app
 The [Linux workflow](.github/workflows/linux.yml) runs the tests, packs both
 architectures on every push and attaches them to each published release.
 
+To refresh the README screenshots, run `docs/screenshots/capture.sh` on a Mac with a
+scratch PostgreSQL server. It builds the app, loads a demo shop database and captures
+each view with the app's `--screenshot` mode.
+
 ## Project layout
 
 | Path | What's there |
@@ -210,6 +251,7 @@ architectures on every push and attaches them to each published release.
 | `app/src/update.rs` | In-app updates from GitHub Releases |
 | `app/src/theme.rs` | Colors, fonts and widgets for both themes |
 | `app/MECHANICS.md` | The exact rules the app follows (paging, filters, editing, fonts) |
+| `docs/screenshots/` | README screenshots, the demo database and the script that captures them |
 
 ## Limitations
 
