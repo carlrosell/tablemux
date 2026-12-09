@@ -16,10 +16,10 @@ pub enum Show {
 
 pub struct ActivityTab {
     db: DbHandle,
-    connected: bool,
+    pub connected: bool,
     pub error: Option<String>,
     pub sessions: Vec<Session>,
-    loaded: bool,
+    pub loaded: bool,
     loading: bool,
     /// When the last request went out.
     last: Option<std::time::Instant>,
@@ -102,6 +102,11 @@ impl ActivityTab {
             self.loading = true;
             self.last = Some(std::time::Instant::now());
         }
+    }
+
+    /// Asks again on the next tick, keeping the list on screen meanwhile.
+    pub fn refresh_soon(&mut self) {
+        self.last = None;
     }
 
     pub fn refresh(&mut self) {
