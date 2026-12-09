@@ -14,6 +14,7 @@ pub mod state;
 pub mod table;
 pub mod theme;
 pub mod welcome;
+pub mod widgets;
 pub mod workspace;
 
 use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
