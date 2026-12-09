@@ -107,7 +107,7 @@ gpui_kit::assets::icon_assets!(AppIcons, [
 const MARK_SVG: &[u8] = include_bytes!("../../assets/tablemux-icon-transparent.svg");
 pub const MARK: &str = "tablemux/mark.svg";
 
-/// Everything the window loads: the logo, TableMux's icons, then the components' own.
+/// Everything the window loads: the logo, TableMux's icons, then the rest of Lucide.
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -118,12 +118,12 @@ impl AssetSource for Assets {
         if let Some(v) = AppIcons.load(path)? {
             return Ok(Some(v));
         }
-        gpui_kit::assets::Assets.load(path)
+        gpui_kit::assets::AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut v = AppIcons.list(path)?;
-        v.extend(gpui_kit::assets::Assets.list(path)?);
+        v.extend(gpui_kit::assets::AllAssets.list(path)?);
         Ok(v)
     }
 }
