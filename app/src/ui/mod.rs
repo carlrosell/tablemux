@@ -26,9 +26,9 @@ use crate::model::{Connection, PasswordMode, Ssh, SslMode, Store, Tag};
 use crate::update::Updater;
 use fields::Fields;
 use gpui_kit::*;
-use state::{Dialog, SideMode, Status, Tab, TabKind, TableView, Welcome};
+use state::{Dialog, SideMode, Tab, TabKind, TableView, Welcome};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use theme::Theme;
 use workspace::{Leave, WorkspaceView};
 
@@ -89,10 +89,32 @@ pub fn run(cx: &mut App, shot: Option<PathBuf>) {
         if let Some(path) = shot {
             take_screenshot(view.clone(), path, window, cx);
         }
+        drive_bench(window, cx);
         view
     })
     .detach_and_log_err(cx);
     cx.activate(true);
+}
+
+/// Testing aid: with TABLEMUX_BENCH_DRIVE=self the benchmark draws frames itself, as fast
+/// as it can, instead of waiting for the display. macOS stops a window's display frames
+/// while the screen is locked, so this is how it runs then. It lays out and paints each
+/// frame but doesn't hand it to the GPU.
+fn drive_bench(window: &mut Window, cx: &mut App) {
+    if !crate::bench::active() || std::env::var("TABLEMUX_BENCH_DRIVE").as_deref() != Ok("self") {
+        return;
+    }
+    window
+        .spawn(cx, async move |cx| {
+            while crate::bench::wants_frames() {
+                let _ = cx.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                cx.background_executor().timer(Duration::from_micros(200)).await;
+            }
+        })
+        .detach();
 }
 
 /// Testing aid: TABLEMUX_TEST_SIZE=900x600 opens the window at that size.
@@ -234,6 +256,7 @@ impl TableMux {
     }
 
     /// True while something is still loading, so a screenshot waits for it.
+    #[cfg(feature = "shots")]
     fn busy(&self, cx: &App) -> bool {
         if self.updater.busy() {
             return true;
@@ -241,7 +264,7 @@ impl TableMux {
         match &self.ws {
             Some(ws) => {
                 let v = ws.read(cx);
-                v.ws.status == Status::Connecting || v.ws.db.pending > 0 || v.test_open.is_some()
+                v.ws.status == state::Status::Connecting || v.ws.db.pending > 0 || v.test_open.is_some()
             }
             None => false,
         }
@@ -300,7 +323,7 @@ pub fn toggle_theme(window: &mut Window, cx: &mut App) {
 fn take_screenshot(view: Entity<TableMux>, path: PathBuf, window: &mut Window, cx: &mut App) {
     window
         .spawn(cx, async move |cx| {
-            let start = Instant::now();
+            let start = std::time::Instant::now();
             let mut quiet = 0;
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;

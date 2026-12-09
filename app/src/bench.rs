@@ -71,6 +71,12 @@ pub fn active() -> bool {
     STATE.lock().unwrap().is_some()
 }
 
+/// True until the scrolling is done: a UI that draws its own frames (see
+/// `TABLEMUX_BENCH_DRIVE`) keeps drawing while this holds, then stops for the idle part.
+pub fn wants_frames() -> bool {
+    active() && !FINISHING.load(Ordering::SeqCst)
+}
+
 fn since_start() -> f64 {
     START.get().map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
@@ -121,6 +127,7 @@ pub fn frame(ready: bool) -> Step {
         });
         let base = serde_json::json!({
             "toolkit": TOOLKIT,
+            "frames_driven_by": if std::env::var("TABLEMUX_BENCH_DRIVE").as_deref() == Ok("self") { "app loop (draw only, no present)" } else { "display" },
             "version": env!("CARGO_PKG_VERSION"),
             "first_frame_ms": round(s.first_frame_ms.unwrap_or(0.0)),
             "table_ready_ms": round(s.ready_ms.unwrap_or(0.0)),
