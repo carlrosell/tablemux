@@ -49,7 +49,8 @@ impl WorkspaceView {
         let active = t.sessions.iter().filter(|s| s.state == "active").count();
         let blocked = t.sessions.iter().filter(|s| !s.blocked_by.is_empty()).count();
         let idle_tx = t.sessions.iter().filter(|s| s.state.starts_with("idle in transaction")).count();
-        let mut parts = vec![(format!("{} sessions", t.sessions.len()), th.text)];
+        let n = t.sessions.len();
+        let mut parts = vec![(format!("{n} session{}", if n == 1 { "" } else { "s" }), th.text)];
         if blocked > 0 {
             parts.push((format!("{blocked} blocked"), th.error));
         }
