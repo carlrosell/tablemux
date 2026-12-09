@@ -151,7 +151,7 @@ pub fn section_label(th: &Theme, text: &str) -> Div {
 
 /// A text field with a search icon inside it.
 pub fn search_input(th: &Theme, input: &Entity<InputState>) -> Input {
-    Input::new(input).prefix(Icon::Search.kit().size(px(13.0)).text_color(th.faint)).small()
+    Input::new(input).prefix(Icon::Search.kit().size(px(13.0)).text_color(th.faint))
 }
 
 /// Error box with a red edge.

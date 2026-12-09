@@ -11,6 +11,7 @@ pub mod grid;
 pub mod icons;
 pub mod query;
 pub mod state;
+pub mod stubs_d;
 pub mod table;
 pub mod theme;
 pub mod welcome;
@@ -45,6 +46,7 @@ pub struct TableMux {
 /// Starts the app: one window, closed with ⌘Q or its close button.
 pub fn run(cx: &mut App, shot: Option<PathBuf>) {
     gpui_kit::init(cx);
+    chrome::bind_keys(cx);
     let dark = match std::env::var("TABLEMUX_THEME").as_deref() {
         Ok("light") => false,
         Ok("dark") => true,
