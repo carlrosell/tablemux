@@ -9,6 +9,7 @@ pub mod dialogs;
 pub mod fields;
 pub mod grid;
 pub mod icons;
+pub mod logo;
 pub mod query;
 pub mod state;
 pub mod table;
@@ -38,6 +39,10 @@ pub struct TableMux {
     /// Wakes the window when the updater's background work has news.
     pub waker: crate::wake::Waker,
     pub fields: Fields<TableMux>,
+    /// What the start screen keeps between frames.
+    pub welcome_ui: welcome::WelcomeUi,
+    /// A key file picked from the form's list, for its field to show.
+    pub pending_key_file: Option<String>,
     _ws_sub: Option<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -114,6 +119,8 @@ impl TableMux {
             updater: Updater::new(&waker),
             waker,
             fields: Fields::default(),
+            welcome_ui: Default::default(),
+            pending_key_file: None,
             _ws_sub: None,
             _tasks: tasks,
         };
