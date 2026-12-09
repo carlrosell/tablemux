@@ -126,6 +126,7 @@ impl TableMux {
     }
 
     /// A field of the form: `set` copies its text into the form.
+    #[allow(clippy::too_many_arguments)]
     fn form_field(
         &mut self,
         key: &str,
@@ -156,6 +157,7 @@ impl TableMux {
     }
 
     /// A dropdown of the form, `key` naming it; `options` are (label, color, chosen).
+    #[allow(clippy::too_many_arguments)]
     fn form_select(&self, key: &'static str, th: &Theme, width: f32, label: &str, color: Hsla, options: Vec<(String, Hsla, bool)>, pick: Pick, cx: &mut Context<Self>) -> AnyElement {
         let open = self.welcome_ui.open_menu.as_ref().is_some_and(|(k, _)| k == key);
         let mut wrap = div().relative().flex_none().child(select_button(key, th, label, color, width, open).on_click(cx.listener(move |this, _, _, cx| {

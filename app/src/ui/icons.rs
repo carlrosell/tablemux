@@ -40,12 +40,7 @@ pub enum Icon {
     More,
     ArrowRight,
     Activity,
-    Copy,
-    Trash,
     Pause,
-    Folder,
-    History,
-    Warning,
 }
 
 impl Icon {
@@ -83,12 +78,7 @@ impl Icon {
             More => IconName::Ellipsis,
             ArrowRight => IconName::ArrowRight,
             Activity => IconName::Activity,
-            Copy => IconName::Copy,
-            Trash => IconName::Trash,
             Pause => IconName::Pause,
-            Folder => IconName::Folder,
-            History => IconName::Clock,
-            Warning => IconName::TriangleAlert,
         }
     }
 

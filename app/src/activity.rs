@@ -30,12 +30,8 @@ pub struct ActivityTab {
     pub selected: Option<i32>,
 }
 
-/// What a click in the tab asks the workspace to do.
+/// What the tab asks the workspace to do.
 pub enum Action {
-    /// Ask before ending this session.
-    Kill(Session),
-    Open(String),
-    Copy(String),
     Toast(String, bool),
 }
 

@@ -359,9 +359,8 @@ impl Workspace {
             self.dialog = kill;
         }
         for a in out {
-            if let activity::Action::Toast(m, e) = a {
-                self.toast(m, e);
-            }
+            let activity::Action::Toast(m, e) = a;
+            self.toast(m, e);
         }
         while let Ok(resp) = self.db.rx.try_recv() {
             if !matches!(resp, Resp::Log { .. } | Resp::ExportProgress { .. }) {
@@ -978,17 +977,6 @@ impl Workspace {
 
 }
 
-/// Turns a click in the activity tab `tab` into a workspace action.
-pub fn activity_act(tab: u64, a: activity::Action) -> Act {
-    match a {
-        activity::Action::Kill(session) => Act::Dialog(Dialog::Kill { tab, session }),
-        activity::Action::Open(sql) => Act::NewQuery(sql),
-        activity::Action::Copy(s) => Act::Copy(s),
-        activity::Action::Toast(m, e) => Act::Toast(m, e),
-    }
-}
-
-/// Testing aid: once the list is loaded, TABLEMUX_TEST_ACTIVITY=kill asks to kill the
 /// first blocking session and "select" selects it.
 pub fn test_kill(t: &mut ActivityTab, tab: u64) -> Option<Dialog> {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1429,7 +1417,7 @@ pub fn group(n: i64) -> String {
     let s = n.abs().to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

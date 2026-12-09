@@ -20,8 +20,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// The right-click menu of a result row (none: the usual cell menu).
-pub const ROW_MENU: &[&str] = &[];
 
 /// Height of the results panel when nobody has dragged its edge yet: half the tab.
 const MIN_RESULTS: f32 = 160.0;
@@ -107,10 +105,14 @@ pub fn after_change(v: &mut WorkspaceView, window: &mut Window, cx: &mut Context
     }
 }
 
+/// What the last completion list offered: where it starts, and each insert with the
+/// characters the cursor steps back after it.
+type Offered = Rc<RefCell<Option<(usize, Vec<(String, usize)>)>>>;
+
 /// SQL completion from TableMux's catalog, in the form GPUI Kit's editor asks for.
 struct SqlCompletion {
     view: WeakEntity<WorkspaceView>,
-    pending: Rc<RefCell<Option<(usize, Vec<(String, usize)>)>>>,
+    pending: Offered,
 }
 
 impl CompletionProvider for SqlCompletion {
@@ -207,7 +209,7 @@ impl WorkspaceView {
         let sql = q.sql.clone();
         // what the last completion list offered: where it starts, and each insert with the
         // characters the cursor steps back after it (so "count()" lands inside the brackets)
-        let pending: Rc<RefCell<Option<(usize, Vec<(String, usize)>)>>> = Rc::default();
+        let pending: Offered = Rc::default();
         let provider = Rc::new(SqlCompletion { view: cx.entity().downgrade(), pending: pending.clone() });
         let state = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
@@ -542,7 +544,7 @@ impl WorkspaceView {
             let res = &q.results[idx];
             if res.has_rows() {
                 let columns: Vec<GridCol> = res.columns.iter().map(|c| GridCol { name: c.clone(), type_name: String::new(), sort: None, numeric: false, link: None }).collect();
-                grid_spec = Some(GridSpec { tab: id, columns, n_rows: res.rows.len(), editable: false, row_numbers: true, first_row_number: 0, row_menu: ROW_MENU });
+                grid_spec = Some(GridSpec { tab: id, columns, n_rows: res.rows.len(), editable: false, row_numbers: true, first_row_number: 0 });
                 None
             } else {
                 Some(

@@ -21,8 +21,11 @@ pub enum Logo {
     Mark,
 }
 
+/// A tinted logo and its width / height.
+type Tinted = Option<(Arc<RenderImage>, f32)>;
+
 thread_local! {
-    static CACHE: RefCell<HashMap<(Logo, u32), Option<(Arc<RenderImage>, f32)>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<(Logo, u32), Tinted>> = RefCell::new(HashMap::new());
 }
 
 /// The mask decoded and colored `tint`, with its width / height.

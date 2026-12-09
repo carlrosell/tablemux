@@ -2,7 +2,7 @@
 //! components, so the whole app looks like one piece.
 
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
-use gpui_kit::{px, rgb as gpui_rgb, rgba, App, Hsla, Pixels, Rgba, Window};
+use gpui_kit::{px, rgb as gpui_rgb, rgba, App, Hsla, Rgba, Window};
 
 #[derive(Clone)]
 pub struct Theme {
@@ -68,7 +68,6 @@ impl SqlColors {
 pub const UI_FONT: f32 = 13.0;
 pub const DATA_FONT: f32 = 11.3;
 pub const MONO_DATA_FONT: f32 = 10.8;
-pub const SMALL_FONT: f32 = 11.5;
 pub const SQL_FONT: f32 = 12.5;
 pub const ROW_HEIGHT: f32 = 27.0;
 
@@ -330,10 +329,6 @@ pub fn keys(s: &str) -> String {
         return s.to_string();
     }
     s.replace("⌘ ", "⌘").replace('⌘', "Ctrl+").replace('⇧', "Shift+").replace('↩', "Enter")
-}
-
-pub fn pt(v: f32) -> Pixels {
-    px(v)
 }
 
 impl gpui_kit::Global for Theme {}

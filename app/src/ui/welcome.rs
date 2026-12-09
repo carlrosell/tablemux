@@ -18,6 +18,7 @@ use gpui_kit::*;
 use std::time::Duration;
 
 /// What the start screen keeps between frames, apart from `Welcome`.
+#[derive(Default)]
 pub struct WelcomeUi {
     /// Focus for the list, so ↑/↓ and Return work on it.
     pub focus: Option<FocusHandle>,
@@ -28,12 +29,6 @@ pub struct WelcomeUi {
     pub ticking: bool,
     /// The form's startup SQL editor, made when it's shown.
     pub startup: Option<(Entity<gpui_kit::component::input::TextareaState>, Subscription)>,
-}
-
-impl Default for WelcomeUi {
-    fn default() -> Self {
-        WelcomeUi { focus: None, open_menu: None, ticking: false, startup: None }
-    }
 }
 
 /// Opens the form for a new connection.
@@ -294,8 +289,8 @@ impl TableMux {
     /// Closes the modal on top; false when none was open.
     fn close_top_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let w = &mut self.welcome;
-        if self.welcome_ui.open_menu.take().is_some() {
-        } else if w.confirm_delete.take().is_some() {
+        if self.welcome_ui.open_menu.take().is_some() || w.confirm_delete.take().is_some() {
+            // closed
         } else if w.ask_password.take().is_some() {
             self.fields.forget("pw.");
         } else if w.url.take().is_some() {

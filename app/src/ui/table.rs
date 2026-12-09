@@ -110,7 +110,6 @@ impl WorkspaceView {
             col = col.child(self.render_changes_bar(id, n_changes, cx));
         }
         col = col.child(self.render_table_bar(id, window, cx));
-        let drop_hint = self.render_drop_hint(cx);
         div()
             .id(("table-tab", id as usize))
             .size_full()
@@ -120,20 +119,7 @@ impl WorkspaceView {
                     cx.stop_propagation();
                 }
             }))
-            .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| {
-                if !this.table_ui.drop_hover {
-                    this.table_ui.drop_hover = true;
-                    cx.notify();
-                }
-            }))
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.table_ui.drop_hover = false;
-                if let Some(p) = paths.paths().first().cloned() {
-                    this.on_file_drop(p, window, cx);
-                }
-            }))
             .child(col)
-            .children(drop_hint)
             .into_any_element()
     }
 
@@ -173,7 +159,7 @@ impl WorkspaceView {
                 }
             })
             .collect();
-        let spec = GridSpec { tab: id, columns, n_rows: t.row_count(), editable: t.kind.editable(), row_numbers: true, first_row_number: t.offset, row_menu: &[] };
+        let spec = GridSpec { tab: id, columns, n_rows: t.row_count(), editable: t.kind.editable(), row_numbers: true, first_row_number: t.offset };
         let grid = self.render_grid(spec, window, cx);
         let mut col = v_flex().size_full();
         if let Some(e) = error {

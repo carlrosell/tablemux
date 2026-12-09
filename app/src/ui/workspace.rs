@@ -194,7 +194,22 @@ impl Render for WorkspaceView {
         if self.ws.show_console {
             root = root.child(self.render_console(window, cx));
         }
-        root.children(self.render_dialog(window, cx)).children(self.render_toast(window, cx))
+        let drop_hint = self.render_drop_hint(cx);
+        root.on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| {
+            if !this.table_ui.drop_hover {
+                this.table_ui.drop_hover = true;
+                cx.notify();
+            }
+        }))
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            this.table_ui.drop_hover = false;
+            if let Some(p) = paths.paths().first().cloned() {
+                this.on_file_drop(p, window, cx);
+            }
+        }))
+        .children(self.render_dialog(window, cx))
+        .children(self.render_toast(window, cx))
+        .children(drop_hint)
     }
 }
 

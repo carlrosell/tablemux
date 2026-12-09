@@ -3,7 +3,7 @@
 
 use crate::ui::icons::Icon;
 use crate::ui::state::{cell_text, TabKind};
-use crate::ui::theme::{self, Theme};
+use crate::ui::theme;
 use crate::ui::workspace::WorkspaceView;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -246,12 +246,8 @@ pub enum GridEvent {
     CopyRow(usize),
     CopyRowInsert(usize),
     QuickFilter { col: usize, value: Cell },
-    /// Double-click on a row of a read-only grid.
-    Activate(usize),
     /// The link arrow of a foreign-key cell was clicked.
     Follow { row: usize, col: usize },
-    /// Entry `item` of `GridSpec::row_menu`, chosen for `row`.
-    RowMenu { row: usize, item: usize },
 }
 
 /// What a grid shows; the rows themselves are read from the tab while drawing.
@@ -262,9 +258,6 @@ pub struct GridSpec {
     pub editable: bool,
     pub row_numbers: bool,
     pub first_row_number: u64,
-    /// Replaces the usual right-click menu (after "Copy cell value"). Entries starting
-    /// with "!" are destructive and shown in red, without the "!".
-    pub row_menu: &'static [&'static str],
 }
 
 /// The cell being edited in place.
@@ -299,8 +292,9 @@ const ROW_NUM_W: f32 = 52.0;
 const CELL_CHARS: usize = 300;
 
 fn default_width(c: &GridCol) -> f32 {
+    // GPUI's macOS text runs about a tenth wider than egui's did at the same size
     let chars = c.name.chars().count() as f32 + c.type_name.chars().count().min(14) as f32 * 0.75;
-    (chars * 7.2 + 44.0).clamp(90.0, 260.0)
+    (chars * 8.0 + 48.0).clamp(100.0, 290.0)
 }
 
 /// What a cell shows: its first line, cut to a length any column can hold.
@@ -628,9 +622,7 @@ impl WorkspaceView {
                                 view_l.update(cx, |v, cx| {
                                     v.focus_grid(window, cx);
                                     if double {
-                                        if !editable {
-                                            v.handle_grid_event(tab, GridEvent::Activate(r), window, cx);
-                                        } else if mark != Mark::Deleted {
+                                        if editable && mark != Mark::Deleted {
                                             let t = match v.grid_cell(tab, r, c).0 {
                                                 Cell::Text(s) => s,
                                                 _ => String::new(),
@@ -708,28 +700,26 @@ impl WorkspaceView {
             .child(div().w_full().flex_none().overflow_hidden().child(header))
             .child(list)
             .context_menu(move |menu, _window, cx| match view.upgrade() {
-                Some(v) => v.read(cx).cell_menu(menu, v.downgrade(), cx),
+                Some(v) => v.read(cx).cell_menu(menu, v.downgrade()),
                 None => menu,
             })
             .into_any_element()
     }
 
     /// The right-click menu of the cell last right-clicked.
-    fn cell_menu(&self, menu: PopupMenu, view: WeakEntity<WorkspaceView>, cx: &App) -> PopupMenu {
+    fn cell_menu(&self, menu: PopupMenu, view: WeakEntity<WorkspaceView>) -> PopupMenu {
         let Some((tab, r, c)) = self.menu_cell else { return menu };
         let Some(g) = self.grid_state_ref(tab) else { return menu };
-        let th = theme::get(cx);
         let (value, _) = self.grid_cell(tab, r, c);
-        let (editable, row_menu, link, n_rows) = match self.ws.tabs.iter().find(|t| t.id == tab).map(|t| &t.kind) {
+        let (editable, link) = match self.ws.tabs.iter().find(|t| t.id == tab).map(|t| &t.kind) {
             Some(TabKind::Table(t)) => {
                 let name = t.result.columns.get(c).cloned().unwrap_or_default();
                 let link = t.meta.references.iter().find(|f| f.columns.contains(&name)).map(|f| f.table.clone());
-                (t.kind.editable(), &[][..], link, t.row_count())
+                (t.kind.editable(), link)
             }
-            Some(TabKind::Query(q)) => (false, crate::ui::query::ROW_MENU, None, q.results.get(q.active_result).map(|r| r.rows.len()).unwrap_or(0)),
+            Some(TabKind::Query(_)) => (false, None),
             _ => return menu,
         };
-        let _ = n_rows;
         let n_sel = if g.multi() && g.is_selected(r) { g.sel.len() } else { 1 };
         let rows_label = |one: &str, many: &str| if n_sel > 1 { many.replace('#', &n_sel.to_string()) } else { one.to_string() };
         let item = |label: String, ev: fn(usize, usize, &Cell) -> GridEvent| {
@@ -743,26 +733,6 @@ impl WorkspaceView {
             })
         };
         let mut menu = menu.min_w(px(210.0)).item(item("Copy cell value".into(), |r, c, _| GridEvent::CopyCell(r, c)));
-        if !row_menu.is_empty() {
-            menu = menu.separator();
-            for (i, entry) in row_menu.iter().enumerate() {
-                let (label, danger) = match entry.strip_prefix('!') {
-                    Some(t) => (t, true),
-                    None => (*entry, false),
-                };
-                let view = view.clone();
-                let mut it = PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
-                    if let Some(v) = view.upgrade() {
-                        v.update(cx, |v, cx| v.handle_grid_event(tab, GridEvent::RowMenu { row: r, item: i }, window, cx));
-                    }
-                });
-                if danger {
-                    it = it.danger();
-                }
-                menu = menu.item(it);
-            }
-            return menu;
-        }
         menu = menu
             .item(item(rows_label("Copy row", "Copy # rows"), |r, _, _| GridEvent::CopyRow(r)))
             .item(item(rows_label("Copy row as INSERT", "Copy # rows as INSERT"), |r, _, _| GridEvent::CopyRowInsert(r)))
@@ -796,7 +766,6 @@ impl WorkspaceView {
                 .item(item(rows_label("Duplicate row", "Duplicate # rows"), |r, _, _| GridEvent::DuplicateRow(r)))
                 .item(item(rows_label("Delete row", "Delete # rows"), |r, _, _| GridEvent::DeleteRow(r)).danger());
         }
-        let _ = th;
         menu
     }
 
@@ -972,7 +941,6 @@ impl WorkspaceView {
                         }
                     }
                 }
-                GridEvent::Activate(_) | GridEvent::RowMenu { .. } => {}
             }
         }
         self.apply(acts, cx);

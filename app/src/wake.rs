@@ -6,7 +6,8 @@ use std::sync::Arc;
 /// The window then reads its channel on its own thread.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-/// A waker that does nothing, for tests and code without a window.
+/// A waker that does nothing, for tests.
+#[cfg(test)]
 pub fn noop() -> Waker {
     Arc::new(|| {})
 }
