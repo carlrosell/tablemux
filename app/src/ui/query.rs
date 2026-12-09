@@ -254,6 +254,10 @@ impl WorkspaceView {
             }
             cx.notify();
         });
+        // a new query tab on screen takes the typing straight away
+        if self.active_id() == Some(id) {
+            state.update(cx, |s, cx| s.focus(window, cx));
+        }
         self.query_ui.editors.insert(id, QueryEditor { state, synced: sql, _sub: sub });
     }
 

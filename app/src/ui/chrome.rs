@@ -3,7 +3,7 @@
 
 use crate::db::{Item, ItemKind};
 use crate::model::Tag;
-use crate::sql::{qualified, Filter};
+use crate::sql::qualified;
 use crate::ui::icons::{Icon, MARK};
 use crate::ui::state::{reveal_file, Act, Dialog, SideMode, Status, TabKind, TableView};
 use crate::ui::theme::{self, Theme};
@@ -804,13 +804,8 @@ impl WorkspaceView {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleFilters, _, cx| {
-            if let Some(a) = this.ws.active {
-                if let TabKind::Table(t) = &mut this.ws.tabs[a].kind {
-                    t.show_filters = !t.show_filters;
-                    if t.show_filters && t.filters.is_empty() {
-                        t.filters.push(Filter::default());
-                    }
-                }
+            if let Some(id) = this.active_id() {
+                this.toggle_filters(id);
             }
             cx.notify();
         }))

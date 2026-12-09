@@ -25,6 +25,8 @@ use std::rc::Rc;
 pub struct TableUi {
     /// A file is being dragged over the window.
     pub drop_hover: bool,
+    /// The table tab whose first filter value takes the focus when next drawn.
+    pub focus_filter: Option<u64>,
 }
 
 /// Runs `f` on the view, from a handler that only has `&mut App`.
@@ -472,6 +474,9 @@ impl WorkspaceView {
             if t.show_filters && t.filters.is_empty() {
                 t.filters.push(Filter::default());
             }
+            if t.show_filters {
+                self.table_ui.focus_filter = Some(id);
+            }
         }
     }
 
@@ -602,6 +607,11 @@ impl WorkspaceView {
             }
         });
         input.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        // ⌘F puts the cursor in the first value, ready to type
+        if i == 0 && !second && self.table_ui.focus_filter == Some(id) {
+            self.table_ui.focus_filter = None;
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
         input
     }
 

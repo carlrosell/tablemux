@@ -196,7 +196,12 @@ impl TableMux {
             TestState::Failed(e) => Some((th.error, e.clone(), false)),
         };
 
+        // a new form starts with its first field focused, so typing goes into it
+        let fresh = self.fields.get("form.name").is_none();
         let name = self.form_field("form.name", c.name.clone(), "My database", false, |f, t| f.conn.name = t.to_string(), window, cx);
+        if fresh {
+            self.fields.focus("form.name", window, cx);
+        }
         let host = self.form_field("form.host", c.host.clone(), "127.0.0.1", false, |f, t| f.conn.host = t.to_string(), window, cx);
         let port = self.form_field("form.port", c.port.to_string(), "5432", false, |f, t| f.conn.port = t.trim().parse().unwrap_or(if t.trim().is_empty() { 5432 } else { f.conn.port }), window, cx);
         let user = self.form_field("form.user", c.user.clone(), "postgres", false, |f, t| f.conn.user = t.to_string(), window, cx);

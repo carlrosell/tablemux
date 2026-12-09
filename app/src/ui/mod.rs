@@ -321,10 +321,15 @@ pub fn toggle_theme(window: &mut Window, cx: &mut App) {
 /// as a PNG and quits. It draws frames itself, so it works with the screen locked.
 #[cfg(feature = "shots")]
 fn take_screenshot(view: Entity<TableMux>, path: PathBuf, window: &mut Window, cx: &mut App) {
+    // TABLEMUX_TEST_INPUT plays mouse and keyboard input once the window is ready, then waits
+    // for it to settle; see `test_input`.
+    let mut steps: std::collections::VecDeque<String> =
+        std::env::var("TABLEMUX_TEST_INPUT").map(|v| v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
     window
         .spawn(cx, async move |cx| {
             let start = std::time::Instant::now();
             let mut quiet = 0;
+            let mut limit = Duration::from_secs(20);
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
                 let busy = cx
@@ -335,7 +340,15 @@ fn take_screenshot(view: Entity<TableMux>, path: PathBuf, window: &mut Window, c
                     })
                     .unwrap_or(false);
                 quiet = if busy { 0 } else { quiet + 1 };
-                if (quiet >= 12 && start.elapsed() > Duration::from_millis(1500)) || start.elapsed() > Duration::from_secs(20) {
+                // input goes in once loading is done, one step every 300 ms
+                if !steps.is_empty() && quiet >= 3 && start.elapsed() > Duration::from_millis(1500) {
+                    let step = steps.pop_front().unwrap();
+                    let _ = cx.update(|window, cx| test_input(&step, window, cx));
+                    quiet = 0;
+                    limit = start.elapsed() + Duration::from_secs(20);
+                    continue;
+                }
+                if (steps.is_empty() && quiet >= 12 && start.elapsed() > Duration::from_millis(1500)) || start.elapsed() > limit {
                     break;
                 }
             }
@@ -357,6 +370,61 @@ fn take_screenshot(view: Entity<TableMux>, path: PathBuf, window: &mut Window, c
             });
         })
         .detach();
+}
+
+/// Testing aid: one step of TABLEMUX_TEST_INPUT, in window points: `click:x,y`,
+/// `dblclick:x,y`, `rclick:x,y`, `cmdclick:x,y`, `shiftclick:x,y`, `move:x,y`,
+/// `scroll:x,y,dy`, `key:cmd-s` (GPUI keystroke syntax), `type:some text`, `wait`.
+#[cfg(feature = "shots")]
+fn test_input(step: &str, window: &mut Window, cx: &mut App) {
+    let (kind, arg) = step.split_once(':').unwrap_or((step, ""));
+    let nums: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let pos = point(px(nums.first().copied().unwrap_or(0.0)), px(nums.get(1).copied().unwrap_or(0.0)));
+    let click = |window: &mut Window, cx: &mut App, button: MouseButton, modifiers: Modifiers, count: usize| {
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: pos, pressed_button: None, modifiers }), cx);
+        for n in 1..=count {
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position: pos, modifiers, click_count: n, first_mouse: false }), cx);
+            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: pos, modifiers, click_count: n }), cx);
+        }
+    };
+    let cmd = if cfg!(target_os = "macos") { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+    match kind {
+        "click" => click(window, cx, MouseButton::Left, Modifiers::default(), 1),
+        "dblclick" => click(window, cx, MouseButton::Left, Modifiers::default(), 2),
+        "rclick" => click(window, cx, MouseButton::Right, Modifiers::default(), 1),
+        "cmdclick" => click(window, cx, MouseButton::Left, cmd, 1),
+        "shiftclick" => click(window, cx, MouseButton::Left, Modifiers { shift: true, ..Default::default() }, 1),
+        "move" => {
+            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: pos, pressed_button: None, modifiers: Modifiers::default() }), cx);
+        }
+        "scroll" => {
+            let dy = nums.get(2).copied().unwrap_or(0.0);
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent { position: pos, delta: ScrollDelta::Pixels(point(px(0.0), px(-dy))), modifiers: Modifiers::default(), touch_phase: TouchPhase::Moved, source: Default::default() }),
+                cx,
+            );
+        }
+        "key" => match Keystroke::parse_with_os(arg, cx.platform_info().os).ok() {
+            Some(k) => {
+                window.dispatch_keystroke(k, cx);
+            }
+            None => eprintln!("bad key {arg}"),
+        },
+        "type" => {
+            for ch in arg.chars() {
+                let key = match ch {
+                    ' ' => "space".to_string(),
+                    c => c.to_string(),
+                };
+                if let Some(mut k) = Keystroke::parse_with_os(&key, cx.platform_info().os).ok() {
+                    k.key_char = Some(ch.to_string());
+                    window.dispatch_keystroke(k, cx);
+                }
+            }
+        }
+        _ => {}
+    }
+    window.refresh();
 }
 
 #[cfg(not(feature = "shots"))]

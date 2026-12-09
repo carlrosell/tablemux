@@ -20,6 +20,8 @@ pub struct WorkspaceView {
     pub fields: Fields<WorkspaceView>,
     /// Focus for the grid on screen, so arrow keys move its selection.
     pub grid_focus: FocusHandle,
+    /// Focus for the workspace itself, so its shortcuts work while nothing inside has it.
+    pub focus: FocusHandle,
     /// The cell being edited in place.
     pub grid_edit: Option<GridEdit>,
     /// The cell last right-clicked, which the cell menu acts on.
@@ -60,6 +62,7 @@ impl WorkspaceView {
             ws,
             fields: Fields::default(),
             grid_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
             grid_edit: None,
             menu_cell: None,
             chrome: Default::default(),
@@ -165,6 +168,10 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = theme::get(cx).clone();
+        // shortcuts reach the workspace only through something focused inside it
+        if window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         let content: AnyElement = match self.ws.active.and_then(|a| self.ws.tabs.get(a)).map(|t| (t.id, &t.kind)) {
             Some((id, TabKind::Table(_))) => self.render_table_tab(id, window, cx),
             Some((id, TabKind::Query(_))) => self.render_query_tab(id, window, cx),
@@ -183,6 +190,7 @@ impl Render for WorkspaceView {
         let mut root = v_flex()
             .id("workspace")
             .key_context("Workspace")
+            .track_focus(&self.focus)
             .size_full()
             .relative()
             .bg(th.window_bg)
