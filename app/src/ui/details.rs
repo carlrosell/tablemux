@@ -1,7 +1,7 @@
 //! The details panel on the right: every field of the selected rows, editable for a
 //! table, or every detail of a session in Server activity.
 
-use crate::ui::fields::FieldEvent;
+use crate::ui::fields::ValueBox;
 use crate::ui::grid::{short_type, Cell, Mark};
 use crate::ui::icons::Icon;
 use crate::ui::state::{cell_text_raw, group, Act, TabKind, TableTab};
@@ -9,7 +9,7 @@ use crate::ui::table::with_view;
 use crate::ui::theme::{self, Theme};
 use crate::ui::widgets::{icon_button_sized, section_label};
 use crate::ui::workspace::WorkspaceView;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -160,6 +160,7 @@ impl WorkspaceView {
             });
         }
         let bufs = t.details_buf.clone();
+        let same_rows = std::mem::replace(&mut t.details_live, live.clone()) == live;
         // rows of other tables that point at this one (saved rows only)
         let referenced: Vec<(String, String, usize)> = if rows.len() == 1 && rows[0] < t.result.rows.len() && needle.is_empty() {
             t.meta
@@ -172,8 +173,13 @@ impl WorkspaceView {
         } else {
             Vec::new()
         };
-        if refill {
+        if !same_rows {
             self.fields.forget(&format!("details.{id}."));
+        } else if refill {
+            // same rows, new values: the fields stay, so one just clicked keeps the focus
+            for (c, text) in bufs.iter().enumerate() {
+                self.fields.refill(&format!("details.{id}.{c}"), text, window, cx);
+            }
         }
 
         let weak = cx.entity().downgrade();
@@ -183,20 +189,13 @@ impl WorkspaceView {
             let c = f.c;
             let text = bufs.get(c).cloned().unwrap_or_default();
             let live2 = live.clone();
-            let input = self.fields.input(&format!("details.{id}.{c}"), window, cx, move |s| s.default_value(text), move |this, ev, text, _, cx| {
-                if ev != FieldEvent::Changed {
-                    return;
-                }
-                if let Some(t) = this.table_mut(id) {
-                    if t.details_buf.get(c).is_some_and(|b| *b != text) {
-                        t.details_buf[c] = text.clone();
-                        t.set_values(&live2, c, Some(text));
-                        cx.notify();
-                    }
+            let input = self.fields.value(&format!("details.{id}.{c}"), text, window, cx, move |this, text, _, cx| {
+                if this.table_mut(id).is_some_and(|t| t.type_in_details(&live2, c, text)) {
+                    cx.notify();
                 }
             });
             let hint = f.hint;
-            input.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+            input.set_placeholder(hint, window, cx);
             let mut head = h_flex()
                 .gap(px(4.0))
                 .when(f.pk, |d| d.child(Icon::Key.kit().size(px(12.0)).text_color(th.warning)))
@@ -209,7 +208,10 @@ impl WorkspaceView {
                     this.follow_from_details(id, Some(fk_i), None, window, cx);
                 })));
             }
-            let field = div().id(("details-field", c)).child(Input::new(&input).disabled(!editable));
+            let field = div().id(("details-field", c)).map(|d| match &input {
+                ValueBox::Line(i) => d.child(Input::new(i).disabled(!editable)),
+                ValueBox::Area(i) => d.child(Textarea::new(i).disabled(!editable)),
+            });
             let field: AnyElement = if editable && hint != "NULL" {
                 let w = weak.clone();
                 let live3 = live.clone();

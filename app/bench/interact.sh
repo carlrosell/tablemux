@@ -46,6 +46,23 @@ run 05-sidebar-and-menu TABLEMUX_THEME=light TABLEMUX_TEST_URL=$url "TABLEMUX_TE
 # ⌘N, type a name, Tab, a host
 run 06-new-connection TABLEMUX_THEME=light "TABLEMUX_TEST_INPUT=key:cmd-n;type:My shop;key:tab;key:cmd-a;type:db.example.com"
 
+# open a cell with line breaks and a tab, change nothing, Return, ⌘S: the text stays as it was
+psql -q -d "$db" -c "update customers set city = E'one\\n\\ttwo' where id = 1"
+psql -q -d "$db" -c "cluster customers using customers_pkey" # changed rows moved to the end; back in id order
+run 07-multi-line-untouched TABLEMUX_THEME=dark TABLEMUX_TEST_URL=$url TABLEMUX_TEST_OPEN=customers \
+  "TABLEMUX_TEST_INPUT=dblclick:646,134;key:enter;key:cmd-s"
+check "opening a multi-line cell keeps its line breaks" "select city = E'one\\n\\ttwo' from customers where id = 1" "t"
+
+# the details panel: the name field keeps the focus from one key to the next, and ⌘S works from it
+run 08-details TABLEMUX_THEME=light TABLEMUX_TEST_URL=$url TABLEMUX_TEST_OPEN=customers \
+  "TABLEMUX_TEST_INPUT=click:646,161;click:1130,225;key:cmd-a;type:A;type:n;type:n;key:cmd-s"
+check "type in the details panel and commit with ⌘S" "select name from customers where id = 2" "Ann"
+
+# Esc throws an edit in place away, so a later ⌘S has nothing to save
+run 09-escape TABLEMUX_THEME=dark TABLEMUX_TEST_URL=$url TABLEMUX_TEST_OPEN=products \
+  "TABLEMUX_TEST_INPUT=dblclick:470,134;type:QQ;key:escape;click:470,161;key:cmd-s"
+check "Esc discards an edit in place" "select count(*) from products where products::text like '%QQ%'" "0"
+
 rm -rf "$cfg"
 dropdb "$db"
 echo "$fails failed"

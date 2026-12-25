@@ -817,15 +817,17 @@ impl WorkspaceView {
             }
             cx.notify();
         }))
-        // Esc closes a dialog first; only without one does it shrink a row selection.
+        // Esc closes a dialog first, then throws away an edit in place; only without either
+        // does it shrink a row selection. (This binding takes the key before `table_key`.)
         .on_action(cx.listener(|this, _: &Escape, window, cx| {
             if this.ws.dialog.is_some() {
                 this.ws.dialog = None;
+            } else if this.grid_edit.is_some() {
+                this.finish_grid_edit(None, window, cx);
             } else if let Some(id) = this.active_id() {
                 if let Some(g) = this.grid_state(id) {
                     g.collapse();
                 }
-                let _ = window;
             }
             cx.notify();
         }))

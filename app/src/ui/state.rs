@@ -97,6 +97,8 @@ pub struct TableTab {
     /// Rows the details panel buffer was filled from.
     pub details_rows: Vec<usize>,
     pub details_buf: Vec<String>,
+    /// The rows an edit in the panel's current fields goes to.
+    pub details_live: Vec<usize>,
     /// Select the first row once data arrives (after following a foreign key).
     pub select_first: bool,
     /// Rows and bytes written while a CSV export of the whole table runs.
@@ -1143,6 +1145,7 @@ impl TableTab {
             paging_text: (limit.to_string(), "0".into()),
             details_rows: Vec::new(),
             details_buf: Vec::new(),
+            details_live: Vec::new(),
             select_first: false,
             export: None,
             import: None,
@@ -1220,6 +1223,20 @@ impl TableTab {
                 self.set_value(r, c, v.clone());
             }
         }
+    }
+
+    /// Text typed in the details panel's field for column `c`. The panel already shows it, so
+    /// its fields stay as they are; refilling them would take the focus away mid-word.
+    /// Returns false when the field held this text already.
+    pub fn type_in_details(&mut self, rows: &[usize], c: usize, text: String) -> bool {
+        if self.details_buf.get(c).is_none_or(|b| *b == text) {
+            return false;
+        }
+        self.details_buf[c] = text.clone();
+        let shown = std::mem::take(&mut self.details_rows);
+        self.set_values(rows, c, Some(text));
+        self.details_rows = shown;
+        true
     }
 
     /// Marks the rows for deletion, or restores them when every one is already marked.
@@ -1570,6 +1587,20 @@ mod tests {
         assert!(t.new_rows.is_empty());
         assert!(t.deleted.contains(&0));
         assert!(t.grid.selected_rows(t.row_count()).is_empty());
+    }
+
+    #[test]
+    pub fn typing_in_the_details_panel_keeps_its_fields() {
+        let mut t = tab();
+        t.details_rows = vec![0];
+        t.details_buf = vec!["1".into(), "a".into()];
+        assert!(t.type_in_details(&[0], 1, "a\nb".into()));
+        assert_eq!(t.edits.get(&(0, 1)), Some(&Some("a\nb".into())));
+        assert_eq!(t.details_rows, vec![0]);
+        assert!(!t.type_in_details(&[0], 1, "a\nb".into()));
+        // an edit made in the grid does refill the panel
+        t.set_value(0, 1, Some("c".into()));
+        assert!(t.details_rows.is_empty());
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! Spreadsheet-like grid for rows: selection, inline editing, sorting, resizable columns
 //! and a cell menu. Only the rows in view are built, so a page of thousands scrolls freely.
 
+use crate::ui::fields::ValueBox;
 use crate::ui::icons::Icon;
 use crate::ui::state::{cell_text, TabKind};
 use crate::ui::theme;
 use crate::ui::workspace::WorkspaceView;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, Sizable};
@@ -265,7 +266,7 @@ pub struct GridEdit {
     pub tab: u64,
     pub row: usize,
     pub col: usize,
-    pub input: Entity<InputState>,
+    pub input: ValueBox,
     _sub: Subscription,
 }
 
@@ -545,7 +546,10 @@ impl WorkspaceView {
                             if let Some((_, _, input)) = editor.as_ref().filter(|(er, ec, _)| *er == r && *ec == c) {
                                 row = row.child(
                                     cell.bg(th2.input_bg).border_1().border_color(th2.accent).rounded(px(3.0)).child(
-                                        div().w_full().px(px(2.0)).child(Input::new(input).appearance(false).small()),
+                                        div().w_full().px(px(2.0)).map(|d| match input {
+                                            ValueBox::Line(i) => d.child(Input::new(i).appearance(false).small()),
+                                            ValueBox::Area(i) => d.child(Textarea::new(i).appearance(false).small()),
+                                        }),
                                     ),
                                 );
                                 continue;
@@ -779,22 +783,27 @@ impl WorkspaceView {
         match (want, &self.grid_edit) {
             (Some((r, c, _)), Some(e)) if e.tab == tab && e.row == r && e.col == c => {}
             (Some((r, c, text)), _) => {
-                let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
-                let sub = cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| match ev {
-                    InputEvent::PressEnter { .. } => {
-                        let v = input.read(cx).value().to_string();
-                        this.finish_grid_edit(Some(v), window, cx);
-                    }
-                    InputEvent::Blur => {
-                        let v = input.read(cx).value().to_string();
-                        this.finish_grid_edit(Some(v), window, cx);
-                    }
-                    _ => {}
-                });
-                input.update(cx, |i, cx| {
-                    i.focus(window, cx);
-                    i.select_all(window, cx);
-                });
+                let (input, sub) = if ValueBox::needs_area(&text) {
+                    // Return keeps the edit, as in a one-line cell; ⇧Return adds a line
+                    let input = cx.new(|cx| TextareaState::new(window, cx).rows(1).soft_wrap(false).submit_on_enter(true).default_value(text));
+                    let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                        InputEvent::PressEnter { secondary: false, shift: true } => {}
+                        InputEvent::PressEnter { .. } => this.commit_grid_edit(window, cx),
+                        InputEvent::Blur => this.leave_grid_edit(window, cx),
+                        _ => {}
+                    });
+                    (ValueBox::Area(input), sub)
+                } else {
+                    let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+                    let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                        InputEvent::PressEnter { .. } => this.commit_grid_edit(window, cx),
+                        InputEvent::Blur => this.leave_grid_edit(window, cx),
+                        _ => {}
+                    });
+                    (ValueBox::Line(input), sub)
+                };
+                input.focus(window, cx);
+                input.select_all(window, cx);
                 self.grid_edit = Some(GridEdit { tab, row: r, col: c, input, _sub: sub });
             }
             (None, Some(e)) if e.tab == tab => self.grid_edit = None,
@@ -823,8 +832,17 @@ impl WorkspaceView {
 
     pub fn commit_grid_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = &self.grid_edit {
-            let v = e.input.read(cx).value().to_string();
+            let v = e.input.value(cx);
             self.finish_grid_edit(Some(v), window, cx);
+        }
+    }
+
+    /// Keeps the edit in place because the focus went elsewhere, and leaves the focus there.
+    fn leave_grid_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx);
+        self.commit_grid_edit(window, cx);
+        if let Some(f) = focused {
+            f.focus(window, cx);
         }
     }
 
