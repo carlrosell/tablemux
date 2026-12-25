@@ -173,10 +173,10 @@ constraints and triggers, read from pg_catalog / information_schema.
 ## Look
 | Value | Number |
 |---|---|
-| Interface fonts | macOS: SF Pro and SF Mono; Linux: fontconfig's `sans-serif` and `monospace`; egui's own fonts when those can't be read |
+| Interface fonts | macOS: the system font (SF Pro) and Menlo; Linux: the families fontconfig picks for `sans-serif` and `monospace` (DejaVu Sans when it can't say) |
 | Shortcut labels | ⌘ ⇧ ↩ on macOS; Ctrl+ Shift+ Enter on Linux |
-| Data font size | 11 pt (drawn at 12.5 in egui, which renders smaller) |
-| SQL font size | 11 pt (drawn at 12.5) |
+| Data font size | 11.3 pt (GPUI's text runs wider than egui's did, so this matches the old 12.5) |
+| SQL font size | 12.5 pt |
 | Sidebar font size | 13 pt |
 | Row padding | 12 → row height 27 (11 + 12 + 4) |
 | Alternating rows | on |

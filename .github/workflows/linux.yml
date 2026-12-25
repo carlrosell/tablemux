@@ -44,7 +44,10 @@ jobs:
       - name: Install build and screenshot tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev xvfb libgl1-mesa-dri libxkbcommon-x11-0 fonts-noto-core
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers \
+            xvfb x11-utils x11-apps imagemagick fonts-noto-core
 
       - name: Install Rust (version from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -62,11 +65,20 @@ jobs:
       - name: Package
         run: ./package-linux.sh
 
-      - name: Screenshot
+      # The packed app must start, open its window and stay up; the screen is kept too.
+      - name: Start the app
         run: |
-          mkdir -p /tmp/tm-shot && tar -C /tmp/tm-shot -xzf dist/*.tar.gz
-          TABLEMUX_CONFIG_DIR=/tmp/tm-shot/config TABLEMUX_THEME=dark \
-            timeout 60 xvfb-run -a -s "-screen 0 1440x900x24" /tmp/tm-shot/*/tablemux --screenshot "$PWD/dist/screenshot-${{ matrix.arch }}.png"
+          mkdir -p /tmp/tm-shot/xdg && chmod 700 /tmp/tm-shot/xdg && tar -C /tmp/tm-shot -xzf dist/*.tar.gz
+          Xvfb :99 -screen 0 1440x900x24 &
+          sleep 2
+          export DISPLAY=:99 XDG_RUNTIME_DIR=/tmp/tm-shot/xdg
+          TABLEMUX_CONFIG_DIR=/tmp/tm-shot/config TABLEMUX_THEME=dark /tmp/tm-shot/*/tablemux > dist/run-${{ matrix.arch }}.log 2>&1 &
+          APP=$!
+          sleep 15
+          kill -0 "$APP" || { echo "TableMux quit"; cat dist/run-*.log; exit 1; }
+          xwininfo -root -tree | grep -q '"TableMux"' || { echo "no TableMux window"; exit 1; }
+          xwd -root -silent | convert xwd:- "dist/screenshot-${{ matrix.arch }}.png"
+          kill "$APP"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -74,6 +86,7 @@ jobs:
           path: |
             app/dist/*.tar.gz
             app/dist/screenshot-*.png
+            app/dist/run-*.log
 
       - name: Attach to the release
         if: github.event_name == 'release'

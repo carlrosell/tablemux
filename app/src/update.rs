@@ -68,7 +68,7 @@ fn now() -> u64 {
 
 impl Updater {
     /// Starts the daily check when it's due.
-    pub fn new(ctx: &eframe::egui::Context) -> Updater {
+    pub fn new(ctx: &crate::wake::Waker) -> Updater {
         let (tx, rx) = channel();
         let auto = crate::model::pref_bool("check_updates", true);
         let mut u = Updater { state: State::Idle, auto, tx, rx };
@@ -91,7 +91,7 @@ impl Updater {
         crate::model::set_pref("check_updates", serde_json::json!(on));
     }
 
-    pub fn check(&mut self, ctx: &eframe::egui::Context, manual: bool) {
+    pub fn check(&mut self, ctx: &crate::wake::Waker, manual: bool) {
         if self.busy() {
             return;
         }
@@ -104,11 +104,11 @@ impl Updater {
                 crate::model::set_pref("last_update_check", serde_json::json!(now()));
             }
             let _ = tx.send(Msg::Checked(r));
-            ctx.request_repaint();
+            ctx();
         });
     }
 
-    pub fn install(&mut self, ctx: &eframe::egui::Context) {
+    pub fn install(&mut self, ctx: &crate::wake::Waker) {
         let release = match &self.state {
             State::Available(r) | State::Failed { release: Some(r), .. } => r.clone(),
             _ => return,
@@ -120,12 +120,12 @@ impl Updater {
         std::thread::spawn(move || {
             let r = install(&release, &done, &tx);
             let _ = tx.send(Msg::Installed(r));
-            ctx.request_repaint();
+            ctx();
         });
     }
 
     /// Takes in results from the background work; call every frame.
-    pub fn poll(&mut self, ctx: &eframe::egui::Context) {
+    pub fn poll(&mut self, ctx: &crate::wake::Waker) {
         while let Ok(m) = self.rx.try_recv() {
             let release = match &self.state {
                 State::Available(r) | State::Downloading { release: r, .. } | State::Verifying(r) => Some(r.clone()),
@@ -149,9 +149,6 @@ impl Updater {
                 Msg::Installed(Ok(path)) => State::Installed(path),
                 Msg::Installed(Err(e)) => State::Failed { message: e, release },
             };
-        }
-        if self.busy() {
-            ctx.request_repaint_after(Duration::from_millis(150));
         }
         if std::env::var("TABLEMUX_TEST_UPDATE").as_deref() == Ok("install") && matches!(self.state, State::Available(_)) {
             self.install(ctx);
