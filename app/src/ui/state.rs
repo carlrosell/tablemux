@@ -202,6 +202,8 @@ pub struct Workspace {
     pub show_console: bool,
     pub show_left: bool,
     pub show_right: bool,
+    /// Row details was opened after the sidebar, so it's the one to keep when only one fits.
+    pub right_last: bool,
     pub dialog: Option<Dialog>,
     pub toast: Option<(String, bool, Instant)>,
     /// A file the toast offers to show in Finder.
@@ -308,6 +310,7 @@ impl Workspace {
             show_console: false,
             show_left: true,
             show_right: true,
+            right_last: false,
             dialog: None,
             toast: None,
             toast_file: None,

@@ -115,6 +115,7 @@ impl WorkspaceView {
     pub fn render_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.test_dialog_once();
         let th = theme::get(cx).clone();
+        let (show_left, show_right) = self.panels(window);
         let w = &self.ws;
         let busy = w.db.pending > 0 || w.status == Status::Connecting;
 
@@ -151,9 +152,9 @@ impl WorkspaceView {
                 d.child(icon_button("tb-cancel", &th, Icon::Stop, "Cancel running queries", false).on_click(cx.listener(|this, _, window, cx| this.act(vec![Act::Cancel], window, cx))))
             });
 
-        let toggle = |id: &'static str, icon: Icon, tip: &'static str, on: bool, f: fn(&mut WorkspaceView)| {
-            icon_button(id, &th, icon, tip, on).on_click(cx.listener(move |this, _, _, cx| {
-                f(this);
+        let toggle = |id: &'static str, icon: Icon, tip: &'static str, on: bool, f: fn(&mut WorkspaceView, &Window)| {
+            icon_button(id, &th, icon, tip, on).on_click(cx.listener(move |this, _, window, cx| {
+                f(this, window);
                 cx.notify();
             }))
         };
@@ -164,17 +165,25 @@ impl WorkspaceView {
                     .on_click(|_, window, cx| crate::ui::toggle_theme(window, cx)),
             )
             .child(div().w(px(6.0)))
-            .child(toggle("tb-left", Icon::PanelLeft, "Sidebar", w.show_left, |v| v.ws.show_left = !v.ws.show_left))
-            .child(toggle("tb-console", Icon::PanelBottom, "Console  ⌘⇧C", w.show_console, |v| v.ws.show_console = !v.ws.show_console))
-            .child(toggle("tb-right", Icon::PanelRight, "Row details", w.show_right, |v| v.ws.show_right = !v.ws.show_right));
+            .child(toggle("tb-left", Icon::PanelLeft, "Sidebar", show_left, |v, window| v.toggle_sidebar(window)))
+            .child(toggle("tb-console", Icon::PanelBottom, "Console  ⌘⇧C", w.show_console, |v, _| v.ws.show_console = !v.ws.show_console))
+            .child(toggle("tb-right", Icon::PanelRight, "Row details", show_right, |v, window| v.toggle_details(window)));
 
         // the connection "omnibar" in the middle
         let full = f32::from(window.viewport_size().width);
-        let bar_w = (full - 560.0).clamp(240.0, 640.0);
+        // centered in the window where that clears the buttons on both sides; in a narrow
+        // window it fills the gap between them and names only what's open
+        let narrow = full < 1100.0;
+        let bar_w = (full - 730.0).clamp(240.0, 640.0);
         let sep = || div().px(px(7.0)).text_size(px(12.0)).text_color(th.null_text).child("/");
         let seg = |s: String, strong: bool| {
             div().flex_none().text_size(px(if strong { 13.0 } else { 12.5 })).text_color(if strong { th.text } else { th.muted }).child(s)
         };
+        let open = w.active.and_then(|a| w.tabs.get(a)).map(|t| match &t.kind {
+            TabKind::Table(t) => t.name.clone(),
+            TabKind::Query(q) => q.title.clone(),
+            TabKind::Activity(_) => "Server activity".into(),
+        });
         let mut crumbs = h_flex().flex_1().min_w_0().justify_center().overflow_hidden().whitespace_nowrap().child(seg(w.conn.display_name(), true)).child(sep()).child(seg(w.conn.database_or_default(), false));
         match w.active.and_then(|a| w.tabs.get(a)).map(|t| &t.kind) {
             Some(TabKind::Table(t)) => crumbs = crumbs.child(sep()).child(seg(t.schema.clone(), false)).child(sep()).child(seg(t.name.clone(), true)),
@@ -182,6 +191,9 @@ impl WorkspaceView {
             Some(TabKind::Activity(_)) => crumbs = crumbs.child(sep()).child(seg("Server activity".into(), true)),
             None if !w.schema.is_empty() => crumbs = crumbs.child(sep()).child(seg(w.schema.clone(), false)),
             None => {}
+        }
+        if narrow {
+            crumbs = div().flex_1().min_w_0().text_center().truncate().text_size(px(13.0)).child(open.unwrap_or_else(|| w.conn.display_name()));
         }
         let right_text = if busy {
             "Working…".to_string()
@@ -192,7 +204,7 @@ impl WorkspaceView {
         };
         let ring = if th.dark { gpui_kit::white().opacity(0.16) } else { gpui_kit::black().opacity(0.2) };
         let omnibar = h_flex()
-            .w(px(bar_w))
+            .map(|d| if narrow { d.flex_1().min_w_0().mx(px(12.0)) } else { d.w(px(bar_w)) })
             .h(px(30.0))
             .px(px(12.0))
             .gap(px(8.0))
@@ -230,9 +242,14 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_between()
-            .child(left)
-            .child(right)
-            .child(div().absolute().inset_0().flex().items_center().justify_center().child(omnibar))
+            .child(left.flex_none())
+            .map(|d| {
+                if narrow {
+                    d.child(omnibar).child(right.flex_none())
+                } else {
+                    d.child(right).child(div().absolute().inset_0().flex().items_center().justify_center().child(omnibar))
+                }
+            })
             .into_any_element()
     }
 
@@ -294,7 +311,7 @@ impl WorkspaceView {
             }
         });
         v_flex()
-            .w(px(260.0))
+            .w(px(crate::ui::workspace::SIDEBAR_W))
             .h_full()
             .flex_none()
             .bg(th.sidebar_bg)
