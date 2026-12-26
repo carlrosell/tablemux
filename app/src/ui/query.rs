@@ -390,12 +390,14 @@ impl WorkspaceView {
     }
 
     fn query_toolbar(&self, id: u64, q: &QueryTab, th: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let w = f32::from(window.viewport_size().width);
-        // shortcut hints only where every button fits with them
-        let wide = w >= 1180.0;
-        let run_all = w >= 900.0;
-        let hint = |h: &'static str| if wide { Some(h) } else { None };
+        let w = self.center_width(window);
+        // shortcut hints only where every button fits with them; "Ctrl+Shift+" is longer than "⌘⇧"
+        let wide = w >= if cfg!(target_os = "macos") { 640.0 } else { 790.0 };
         let running = q.running;
+        // too narrow for every button: Run all stays on ⌘⇧↩, and Clear makes way for Stop
+        let run_all = w >= if running { 610.0 } else { 500.0 };
+        let clear = !running || w >= 900.0;
+        let hint = |h: &'static str| if wide { Some(h) } else { None };
         let tip = |text: &'static str| move |window: &mut Window, cx: &mut App| Tooltip::new(text).build(window, cx);
         let mut left = h_flex().gap(px(6.0)).child(
             widgets::button("q-run", th, Kind::Primary, Some(Icon::Play), "Run", hint("⌘↩"), running)
@@ -427,13 +429,13 @@ impl WorkspaceView {
         }
         let right = h_flex()
             .gap(px(6.0))
-            .child(widgets::button("q-clear", th, Kind::Ghost, None, "Clear", None, false).on_click(cx.listener(move |this, _, window, cx| {
+            .when(clear, |d| d.child(widgets::button("q-clear", th, Kind::Ghost, None, "Clear", None, false).on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(TabKind::Query(q)) = this.ws.tab_mut(id).map(|t| &mut t.kind) {
                     q.sql.clear();
                 }
                 after_change(this, window, cx);
                 cx.notify();
-            })))
+            }))))
             .child(
                 widgets::icon_button("q-export", th, Icon::Export, "Export the result as CSV to Downloads", false)
                     .on_click(cx.listener(move |this, _, window, cx| this.act(vec![Act::ExportCsv(id)], window, cx))),
@@ -531,7 +533,7 @@ impl WorkspaceView {
         // ---- body
         let mut grid_spec = None;
         let body: Option<AnyElement> = if let (true, Some(plan)) = (q.show_plan, &q.plan) {
-            Some(crate::ui::plan_view::render(plan, id, th, window))
+            Some(crate::ui::plan_view::render(plan, id, th, self.center_width(window)))
         } else if q.results.is_empty() {
             q.error.is_none().then(|| {
                 div()

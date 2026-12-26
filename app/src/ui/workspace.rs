@@ -11,6 +11,11 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use std::time::Duration;
 
+pub const SIDEBAR_W: f32 = 260.0;
+pub const DETAILS_W: f32 = 290.0;
+/// The least room a tab needs. Where both side panels would leave less, only one shows.
+const MIN_CENTER: f32 = 440.0;
+
 /// Asks the window to go back to the connection list.
 pub struct Leave;
 
@@ -159,6 +164,42 @@ impl WorkspaceView {
         }
     }
 
+    /// Whether the window is too narrow for both side panels.
+    fn one_panel(&self, window: &Window) -> bool {
+        f32::from(window.viewport_size().width) < SIDEBAR_W + DETAILS_W + MIN_CENTER
+    }
+
+    /// Which side panels are on screen: (sidebar, row details).
+    pub fn panels(&self, window: &Window) -> (bool, bool) {
+        let (left, right) = (self.ws.show_left, self.ws.show_right);
+        if left && right && self.one_panel(window) {
+            (!self.ws.right_last, self.ws.right_last)
+        } else {
+            (left, right)
+        }
+    }
+
+    /// The width of the tab area, between the side panels.
+    pub fn center_width(&self, window: &Window) -> f32 {
+        let (left, right) = self.panels(window);
+        f32::from(window.viewport_size().width) - if left { SIDEBAR_W } else { 0.0 } - if right { DETAILS_W } else { 0.0 }
+    }
+
+    pub fn toggle_sidebar(&mut self, window: &Window) {
+        self.ws.show_left = !self.panels(window).0;
+        self.ws.right_last = false;
+        if !self.ws.show_left && self.one_panel(window) {
+            // closing it is to make room, so don't bring row details up in its place
+            self.ws.show_right = false;
+        }
+    }
+
+    /// In a narrow window the sidebar makes way, and comes back when row details closes.
+    pub fn toggle_details(&mut self, window: &Window) {
+        self.ws.show_right = !self.panels(window).1;
+        self.ws.right_last = self.ws.show_right;
+    }
+
     /// The id of the tab on screen.
     pub fn active_id(&self) -> Option<u64> {
         self.ws.active.and_then(|a| self.ws.tabs.get(a)).map(|t| t.id)
@@ -179,12 +220,13 @@ impl Render for WorkspaceView {
             None => self.render_empty_workspace(window, cx),
         };
         let center = v_flex().flex_1().min_w_0().h_full().child(self.render_tab_bar(window, cx)).child(div().flex_1().min_h_0().child(content));
+        let (show_left, show_right) = self.panels(window);
         let mut body = h_flex().flex_1().min_h_0().w_full();
-        if self.ws.show_left {
+        if show_left {
             body = body.child(self.render_sidebar(window, cx));
         }
         body = body.child(center);
-        if self.ws.show_right {
+        if show_right {
             body = body.child(self.render_details(window, cx));
         }
         let mut root = v_flex()

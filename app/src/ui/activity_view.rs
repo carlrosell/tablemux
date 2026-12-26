@@ -43,7 +43,7 @@ impl WorkspaceView {
         });
         let current_db = self.ws.conn.database_or_default();
         let Some(TabKind::Activity(t)) = self.ws.tabs.iter().find(|t| t.id == id).map(|t| &t.kind) else { return Empty.into_any_element() };
-        let width = f32::from(window.viewport_size().width) - if self.ws.show_left { 260.0 } else { 0.0 } - if self.ws.show_right { 330.0 } else { 0.0 } - 32.0;
+        let width = self.center_width(window) - 32.0;
 
         // summary, and live / paused
         let active = t.sessions.iter().filter(|s| s.state == "active").count();

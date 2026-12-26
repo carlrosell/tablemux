@@ -95,7 +95,7 @@ impl WorkspaceView {
             None => empty(&th).into_any_element(),
         };
         v_flex()
-            .w(px(290.0))
+            .w(px(crate::ui::workspace::DETAILS_W))
             .h_full()
             .flex_none()
             .bg(th.sidebar_bg)

@@ -23,10 +23,8 @@ fn share_color(th: &Theme, share: f32) -> Hsla {
 }
 
 /// Draws `plan` for query tab `id`.
-pub fn render(plan: &Plan, id: u64, th: &Theme, window: &Window) -> AnyElement {
-    // the panel is about the window's width less the side panels; columns on the left go
-    // first when it's narrow
-    let w = f32::from(window.viewport_size().width) - 600.0;
+pub fn render(plan: &Plan, id: u64, th: &Theme, w: f32) -> AnyElement {
+    // columns on the left go first when the panel is narrow
     let show_bar = w >= 360.0;
     let time_w = if show_bar { 174.0 } else { 122.0 };
     let rows_w = if w >= 440.0 { 84.0 } else { 0.0 };

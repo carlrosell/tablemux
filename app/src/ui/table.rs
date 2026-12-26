@@ -109,7 +109,7 @@ impl WorkspaceView {
         }
         col = col.child(div().flex_1().min_h_0().relative().child(body));
         if view == TableView::Data && n_changes > 0 {
-            col = col.child(self.render_changes_bar(id, n_changes, cx));
+            col = col.child(self.render_changes_bar(id, n_changes, window, cx));
         }
         col = col.child(self.render_table_bar(id, window, cx));
         div()
@@ -188,15 +188,16 @@ impl WorkspaceView {
     }
 
     /// The bar above the bottom bar while there are unsaved changes.
-    fn render_changes_bar(&mut self, id: u64, n: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_changes_bar(&mut self, id: u64, n: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme::get(cx).clone();
+        let roomy = self.center_width(window) >= 520.0;
         let committing = self.table_ref(id).is_some_and(|t| t.committing);
         let label = format!("{n} change{}", if n == 1 { "" } else { "s" });
         bar(&th)
             .h(px(40.0))
             .gap(px(4.0))
             .child(chip(&label, th.warning, th.warning.opacity(0.13), 11.5).mr(px(4.0)))
-            .child(div().text_size(px(11.5)).text_color(th.faint).whitespace_nowrap().overflow_hidden().child("Not saved yet"))
+            .when(roomy, |d| d.child(div().text_size(px(11.5)).text_color(th.faint).whitespace_nowrap().child("Not saved yet")))
             .child(div().flex_1())
             .child(
                 button(("review", id as usize), &th, Kind::Ghost, None, "Review", None, false).tooltip(tip("See the SQL that will run")).on_click(cx.listener(move |this, _, window, cx| {
@@ -230,10 +231,12 @@ impl WorkspaceView {
     }
 
     /// The bottom bar: view switch and row buttons on the left; timing, reload, import,
-    /// export, filters and paging on the right.
+    /// export, filters and paging on the right. In a narrow tab the right half gets a line of its own.
     fn render_table_bar(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme::get(cx).clone();
         let weak = cx.entity().downgrade();
+        let width = self.center_width(window);
+        let narrow = width < 900.0;
         let t = self.table_ref(id).unwrap();
         let opts: Vec<(TableView, &str)> = if t.kind == ItemKind::Sequence {
             vec![(TableView::Data, "Data")]
@@ -267,33 +270,38 @@ impl WorkspaceView {
                 })) } else { del });
         }
 
-        let mut right = h_flex().gap(px(2.0)).flex_none();
+        let mut right = h_flex().gap(px(2.0)).flex_none().ml_auto();
         if t.view != TableView::Data {
             right = right.child(icon_button(("reload-structure", id as usize), &th, Icon::Refresh, "Reload structure", false).on_click(cx.listener(move |this, _, window, cx| {
                 this.act(vec![Act::LoadStructure(id)], window, cx)
             })));
             return bar(&th).h(px(42.0)).child(left).child(div().flex_1()).child(right).into_any_element();
         }
-        // timing
-        if t.loading {
-            right = right.child(div().px(px(6.0)).child(Spinner::new().with_size(px(14.0)).color(th.accent)));
+        // timing, in a slot that keeps its width so the bar doesn't move as a page loads
+        let timing = div().px(px(6.0)).min_w(px(58.0)).flex().justify_end();
+        if width < 560.0 {
+            // no room: paging matters more, and the toolbar shows when it's working
+        } else if t.loading {
+            right = right.child(timing.child(Spinner::new().with_size(px(14.0)).color(th.accent)));
         } else if t.elapsed_ms > 0 {
-            right = right.child(div().px(px(6.0)).font_family(theme::mono_font()).text_size(px(11.0)).text_color(th.faint).whitespace_nowrap().child(format!("{} ms", t.elapsed_ms)));
+            right = right.child(timing.font_family(theme::mono_font()).text_size(px(11.0)).text_color(th.faint).whitespace_nowrap().child(format!("{} ms", t.elapsed_ms)));
         }
         right = right.child(icon_button(("reload", id as usize), &th, Icon::Refresh, "Reload  ⌘R", false).on_click(cx.listener(move |this, _, window, cx| this.act(vec![Act::LoadData(id)], window, cx))));
         if let Some((rows, bytes, size)) = t.import {
             let pct = if size > 0 { (bytes as f64 / size as f64 * 100.0).min(100.0) } else { 0.0 };
             let full = format!("Importing {} rows · {pct:.0}%", group(rows as i64));
+            let short = if narrow { format!("{pct:.0}%") } else { full.clone() };
             right = right
                 .child(Spinner::new().with_size(px(14.0)).color(th.accent))
-                .child(div().id(("import-progress", id as usize)).px(px(4.0)).font_family(theme::mono_font()).text_size(px(11.0)).text_color(th.muted).whitespace_nowrap().child(full.clone()).tooltip(tip(&full)))
+                .child(div().id(("import-progress", id as usize)).px(px(4.0)).font_family(theme::mono_font()).text_size(px(11.0)).text_color(th.muted).whitespace_nowrap().child(short).tooltip(tip(&full)))
                 .child(icon_button(("stop-import", id as usize), &th, Icon::Stop, "Stop the import", false).on_click(cx.listener(|this, _, window, cx| this.act(vec![Act::Cancel], window, cx))));
         } else if let Some((rows, bytes)) = t.export {
             let mb = bytes as f64 / 1_048_576.0;
             let full = format!("Exporting {} rows · {mb:.1} MB", group(rows as i64));
+            let short = if narrow { format!("{mb:.1} MB") } else { full.clone() };
             right = right
                 .child(Spinner::new().with_size(px(14.0)).color(th.accent))
-                .child(div().id(("export-progress", id as usize)).px(px(4.0)).font_family(theme::mono_font()).text_size(px(11.0)).text_color(th.muted).whitespace_nowrap().child(full.clone()).tooltip(tip(&full)))
+                .child(div().id(("export-progress", id as usize)).px(px(4.0)).font_family(theme::mono_font()).text_size(px(11.0)).text_color(th.muted).whitespace_nowrap().child(short).tooltip(tip(&full)))
                 .child(icon_button(("stop-export", id as usize), &th, Icon::Stop, "Stop the export", false).on_click(cx.listener(|this, _, window, cx| this.act(vec![Act::Cancel], window, cx))));
         } else {
             if t.kind == ItemKind::Table {
@@ -382,7 +390,7 @@ impl WorkspaceView {
             } else {
                 next.opacity(0.4)
             });
-        bar(&th).h(px(42.0)).gap(px(8.0)).child(left).child(div().flex_1()).child(right).into_any_element()
+        bar(&th).min_h(px(42.0)).py(px(5.0)).flex_wrap().gap_x(px(8.0)).gap_y(px(4.0)).child(left).child(right).into_any_element()
     }
 
     /// The paging popover: page size and offset.
